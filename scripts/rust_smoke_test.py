@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""glyph Rust duman testi (stdlib only).
+"""fastfind Rust duman testi (stdlib only).
 
 Gecici bir cok parcali Cargo workspace uretir, derlenmis binary'yi MCP stdio
 ile calistirir ve Rust dil sunucusu uzerinden temel araclari uctan uca dogrular.
@@ -18,17 +18,17 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMEOUT = float(os.environ.get("GLYPH_SMOKE_TIMEOUT", "60"))
-DIAG_TIMEOUT = float(os.environ.get("GLYPH_SMOKE_DIAG_TIMEOUT", "180"))
+TIMEOUT = float(os.environ.get("FASTFIND_SMOKE_TIMEOUT", "60"))
+DIAG_TIMEOUT = float(os.environ.get("FASTFIND_SMOKE_DIAG_TIMEOUT", "180"))
 
 
 def find_binary():
-    env = os.environ.get("GLYPH_BIN")
+    env = os.environ.get("FASTFIND_BIN")
     if env and Path(env).is_file():
         return env
     for candidate in (
-        ROOT / "target" / "debug" / "glyph",
-        ROOT / "target" / "release" / "glyph",
+        ROOT / "target" / "debug" / "fastfind",
+        ROOT / "target" / "release" / "fastfind",
     ):
         if candidate.is_file():
             return str(candidate)
@@ -36,7 +36,7 @@ def find_binary():
 
 
 def find_rust_analyzer():
-    env = os.environ.get("GLYPH_RUST_BIN")
+    env = os.environ.get("FASTFIND_RUST_BIN")
     if env and Path(env).is_file():
         return env
     found = shutil.which("rust-analyzer")
@@ -132,7 +132,7 @@ class Client:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd="/tmp",
-            env={**os.environ, "GLYPH_NO_DAEMON": "1"},
+            env={**os.environ, "FASTFIND_NO_DAEMON": "1"},
         )
         self.id = 0
         self.q = queue.Queue()
@@ -238,14 +238,14 @@ def main():
     binary = find_binary()
     if not binary:
         print(
-            "glyph binary bulunamadi; once 'cargo build' calistirin.",
+            "fastfind binary bulunamadi; once 'cargo build' calistirin.",
             file=sys.stderr,
         )
         return 2
     rust_analyzer = find_rust_analyzer()
     if not rust_analyzer:
         print(
-            "SKIP: rust-analyzer bulunamadi (GLYPH_RUST_BIN ayarlayin veya 'rustup component add rust-analyzer')."
+            "SKIP: rust-analyzer bulunamadi (FASTFIND_RUST_BIN ayarlayin veya 'rustup component add rust-analyzer')."
         )
         return 0
     try:
@@ -263,9 +263,9 @@ def main():
     except Exception as e:
         print(f"SKIP: rust-analyzer calistirilamadi: {e}")
         return 0
-    os.environ["GLYPH_RUST_BIN"] = rust_analyzer
+    os.environ["FASTFIND_RUST_BIN"] = rust_analyzer
 
-    tmp = Path(tempfile.mkdtemp(prefix="glyph-rust-smoke-"))
+    tmp = Path(tempfile.mkdtemp(prefix="fastfind-rust-smoke-"))
     proj = tmp / "project"
     write_fixture(proj)
     client = None

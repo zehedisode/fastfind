@@ -75,6 +75,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastfind"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "globset",
+ "ignore",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -91,20 +105,6 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
-]
-
-[[package]]
-name = "glyph"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "globset",
- "ignore",
- "regex",
- "serde",
- "serde_json",
- "serde_yaml",
- "tokio",
 ]
 
 [[package]]

@@ -1,6 +1,8 @@
-![glyph](assets/banner.svg)
+![FastFind (FF)](assets/banner.svg)
 
-# glyph
+# FastFind (FF)
+
+Kısaltma: **FF**. Komut/ikili adı: `fastfind`; kısayol: `ff`.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange?logo=rust&logoColor=white)
@@ -18,21 +20,21 @@ Satır numaraları 0 tabanlıdır; semboller `Sinif/metot` biçiminde `/` ayraç
 - **Tek binary:** Dil sunucuları dışında bağımlılık yok; `cargo build --release` sonrası ~3,6 MB tek çalıştırılabilir dosya.
 - **30 MCP aracı:** Sembol gezintisi, referans/uygulama/tip hiyerarşisi, sembol düzenleme, regex arama-değiştirme, bellek yönetimi ve kabuk.
 - **Hızlı referans motoru:** Bellek içi artımlı indeks, dosya başına mtime + boyut denetimi, yorum/metin eleme, paralel tarama ve 32 MiB üst sınır. Soğuk ilk çağrı ~13 ms, sıcak ~0,6-1,2 ms.
-- **Akıllı karar motoru:** Sembol adı ve türü projede tekse yerel motora, aynı ad ve türden birden fazla tanım varsa tip-bilgili LSP'ye gider; `GLYPH_REFS_BACKEND` ile `auto` / `lsp` / `native` zorlanabilir.
+- **Akıllı karar motoru:** Sembol adı ve türü projede tekse yerel motora, aynı ad ve türden birden fazla tanım varsa tip-bilgili LSP'ye gider; `FASTFIND_REFS_BACKEND` ile `auto` / `lsp` / `native` zorlanabilir.
 - **Kalıcı sıcak daemon:** Aynı proje için yeni oturumlar dil sunucusunu, referans indeksini ve hafızayı yeniden başlatmaz.
 - **Disk sembol hafızası:** Dosya değişikliği (mtime + boyut) denetimiyle semboller kalıcı saklanır; arka planda ön yükleme yapılır.
-- **Hızlı ve dayanıklı LSP katmanı:** TypeScript sunucusu `GLYPH_TYPESCRIPT_BIN` → PATH → Serena statik kurulumu sırasıyla otomatik bulunur; Rust-analyzer için hazır olma sinyali beklenir, ölen sunucu otomatik yeniden başlatılır, geçici sunucu iptalleri yeniden denenir, tanılama pull/push yarışı yönetilir.
+- **Hızlı ve dayanıklı LSP katmanı:** TypeScript sunucusu `FASTFIND_TYPESCRIPT_BIN` → PATH → Serena statik kurulumu sırasıyla otomatik bulunur; Rust-analyzer için hazır olma sinyali beklenir, ölen sunucu otomatik yeniden başlatılır, geçici sunucu iptalleri yeniden denenir, tanılama pull/push yarışı yönetilir.
 - **Güvenli çalışma alanı:** Proje kökü dışına çıkan yollar, symlink kaçışları, bellek yolu kaçışları ve workspace edit sınırları denetlenir.
 
 ## Hız karşılaştırması
 
 ### Referans arama: TypeScript (271 dosya, ~2 MB)
 
-![glyph ve Serena referans arama karşılaştırması](assets/benchmark.svg)
+![fastfind ve Serena referans arama karşılaştırması](assets/benchmark.svg)
 
 Aynı makinede, aynı sembolde (`parseMoneyInput`) 10 sıcak çağrı ve bir soğuk çağrı:
 
-| Senaryo | glyph | Serena | Fark |
+| Senaryo | FastFind (FF) | Serena | Fark |
 |---|---:|---:|---:|
 | İlk (soğuk) `find_referencing_symbols` | ~13 ms | ~16,5 sn | ~1265× |
 | Sıcak medyan | 1,2 ms | 224 ms | ~187× |
@@ -45,7 +47,7 @@ Aynı makinede, aynı sembolde (`parseMoneyInput`) 10 sıcak çağrı ve bir so�
 
 Aynı makinede orijinal Serena 2.1.0 ile 3 tekrarlı medyan:
 
-| Senaryo | glyph | Serena 2.1.0 |
+| Senaryo | FastFind (FF) | Serena 2.1.0 |
 |---|---:|---:|
 | Süreç + initialize + tools/list | 4 ms | 988 ms |
 | Sıcak `get_symbols_overview` | 0,3 ms | 101 ms |
@@ -61,41 +63,44 @@ Aynı makinede orijinal Serena 2.1.0 ile 3 tekrarlı medyan:
 - **Yerel motor (`src/refs.rs`):** Dosyalar `ignore` kurallarına (`.gitignore`, `ignored_paths`) uyarak taranır; yorumlar ve metinler atlanır, tanımlayıcılar dosya başına haritada tutulur. Dosya tarihi/boyutu değişmediyse yeniden okunmaz; silinen dosya indeksten düşer, yeni/değişen dosyalar `JoinSet` ile paralel işlenir.
 - **Karar motoru:** Otomatik modda hedef sembolün adı ve türü tüm sembol hafızasında taranır. Tek tanım varsa hızlı yerel motor, çakışma varsa LSP kullanılır; LSP açılamazsa yerel motora düşülür.
 - **LSP yolu:** TypeScript dil sunucusu proje dosyalarını değişenler üzerinden önbellekli senkronize eder; böylece ilk çağrı ~2-3 saniye, sıcak çağrılar ~20-50 ms sürer ve çapraz dosya sonuçları eksiksiz olur.
-- **Geri dönüş:** `GLYPH_REFS_BACKEND=auto` (varsayılan), `lsp` veya `native`. `native` tip bilgisi gerektirmeyen en hızlı yoldur; yorum/metin dışındaki eşleşmelerde aynı adlı farklı sembolleri ayırt etmez.
+- **Geri dönüş:** `FASTFIND_REFS_BACKEND=auto` (varsayılan), `lsp` veya `native`. `native` tip bilgisi gerektirmeyen en hızlı yoldur; yorum/metin dışındaki eşleşmelerde aynı adlı farklı sembolleri ayırt etmez.
 
 ## Kurulum
 
 ### Hazır binary (Linux x86_64)
 
-[Son sürümü indir](https://github.com/zehedisode/glyph/releases/latest) (`glyph-linux-x86_64`), çalıştırma izni ver ve PATH'e ekle:
+[Son sürümü indir](https://github.com/zehedisode/fastfind/releases/latest) (`fastfind-linux-x86_64`), çalıştırma izni ver ve PATH'e ekle:
 
 ```bash
-chmod +x glyph-linux-x86_64
-sudo mv glyph-linux-x86_64 /usr/local/bin/glyph
-glyph --version
+chmod +x fastfind-linux-x86_64
+sudo mv fastfind-linux-x86_64 /usr/local/bin/fastfind
+fastfind --version
+# İsteğe bağlı FF kısayolu:
+sudo ln -sf /usr/local/bin/fastfind /usr/local/bin/ff
+ff --version
 ```
 
 ### Kaynaktan derleme
 
 ```bash
-git clone https://github.com/zehedisode/glyph.git
-cd glyph
+git clone https://github.com/zehedisode/fastfind.git
+cd fastfind
 cargo build --release
 ```
 
-Binary: `target/release/glyph`. Rust 1.88 veya üzeri gerekir.
+Binary: `target/release/fastfind` (FF kısayolu: `target/release/ff`). Rust 1.88 veya üzeri gerekir.
 
-Dil sunucuları binary'ye gömülü değildir; kullanacağınız dilin sunucusunu PATH'e kurun. Her sunucu için `GLYPH_<ANAHTAR>_BIN` ortam değişkeniyle tam yol da verilebilir. TypeScript için Serena'nın statik kurulum yolu (`~/.serena/language_servers/static/TypeScriptLanguageServer/ts-lsp/...`) da otomatik denenir.
+Dil sunucuları binary'ye gömülü değildir; kullanacağınız dilin sunucusunu PATH'e kurun. Her sunucu için `FASTFIND_<ANAHTAR>_BIN` ortam değişkeniyle tam yol da verilebilir. TypeScript için Serena'nın statik kurulum yolu (`~/.serena/language_servers/static/TypeScriptLanguageServer/ts-lsp/...`) da otomatik denenir.
 
 | Dil | Sunucu (PATH'te aranır) | Kurulum örneği | Ortam değişkeni |
 | --- | --- | --- | --- |
-| Rust | `rust-analyzer` | `rustup component add rust-analyzer` | `GLYPH_RUST_BIN` |
-| TypeScript / JavaScript | `typescript-language-server` | `npm install -g typescript typescript-language-server` | `GLYPH_TYPESCRIPT_BIN` |
-| Python | `jedi-language-server`, `basedpyright-langserver` veya `pyright-langserver` | `pip install jedi-language-server` | `GLYPH_PYTHON_BIN` |
-| Go | `gopls` | `go install golang.org/x/tools/gopls@latest` | `GLYPH_GO_BIN` |
-| C / C++ | `clangd` | `apt install clangd` | `GLYPH_CPP_BIN` |
-| Ruby | `ruby-lsp` veya `solargraph` | `gem install ruby-lsp` | `GLYPH_RUBY_BIN` |
-| Bash | `bash-language-server` | `npm install -g bash-language-server` | `GLYPH_BASH_BIN` |
+| Rust | `rust-analyzer` | `rustup component add rust-analyzer` | `FASTFIND_RUST_BIN` |
+| TypeScript / JavaScript | `typescript-language-server` | `npm install -g typescript typescript-language-server` | `FASTFIND_TYPESCRIPT_BIN` |
+| Python | `jedi-language-server`, `basedpyright-langserver` veya `pyright-langserver` | `pip install jedi-language-server` | `FASTFIND_PYTHON_BIN` |
+| Go | `gopls` | `go install golang.org/x/tools/gopls@latest` | `FASTFIND_GO_BIN` |
+| C / C++ | `clangd` | `apt install clangd` | `FASTFIND_CPP_BIN` |
+| Ruby | `ruby-lsp` veya `solargraph` | `gem install ruby-lsp` | `FASTFIND_RUBY_BIN` |
+| Bash | `bash-language-server` | `npm install -g bash-language-server` | `FASTFIND_BASH_BIN` |
 
 Java desteği yoktur.
 
@@ -104,15 +109,17 @@ Java desteği yoktur.
 ```json
 {
   "mcpServers": {
-    "glyph": {
-      "command": "/tam/yol/glyph",
+    "fastfind": {
+      "command": "/tam/yol/fastfind",
       "args": ["start-mcp-server", "--project", "/tam/yol/proje"]
     }
   }
 }
 ```
 
-`--project-from-cwd` geçerli dizini kullanır; `-p` / `--project=` da kabul edilir. Sunucu stdio üzerinden satır başına bir JSON-RPC mesajı konuşur. Hata ayıklama için `GLYPH_LOG=1` dil sunucusu stderr'ini sunucunun stderr'ine aktarır.
+`command` için `/tam/yol/ff` de kullanılabilir.
+
+`--project-from-cwd` geçerli dizini kullanır; `-p` / `--project=` da kabul edilir. Sunucu stdio üzerinden satır başına bir JSON-RPC mesajı konuşur. Hata ayıklama için `FASTFIND_LOG=1` dil sunucusu stderr'ini sunucunun stderr'ine aktarır.
 
 ## Araçlar (30)
 
@@ -129,7 +136,7 @@ Java desteği yoktur.
 
 ```mermaid
 flowchart LR
-    A[MCP istemcisi] -->|stdio JSON-RPC| B(glyph proxy)
+    A[MCP istemcisi] -->|stdio JSON-RPC| B(fastfind proxy)
     B -->|Unix soketi| D[Proje daemon'u]
     D --> E[Engine + araçlar]
     E --> F[Kalıcı sembol hafızası]
@@ -141,12 +148,12 @@ flowchart LR
     G --> J[diğer dil sunucuları]
 ```
 
-- **Proxy + daemon:** İlk MCP oturumu proje başına arka planda tek bir daemon başlatır; sonraki oturumlar aynı sıcak daemon'a bağlanır. `GLYPH_NO_DAEMON=1` ile eski her-süreç-kendi-sunucusu moduna dönülür.
-- **Daemon güvenliği:** Soket `$XDG_RUNTIME_DIR/glyph/` (yoksa `/tmp/glyph-<uid>/`) altında yalnız kullanıcıya ait 0700 dizinde ve 0600 soketle tutulur. Son istemci ayrıldıktan sonra varsayılan 900 saniye boşta kalınca kapanır.
-- **Hafıza:** Semboller `GLYPH_CACHE_DIR` (yoksa `$XDG_CACHE_HOME/glyph` veya `~/.cache/glyph`) altında proje başına saklanır. Dizin 0700, dosyalar 0600 izinlidir; symlink kaçışları reddedilir; 32 MiB üstü hafızalar yazılmaz.
-- **Arka plan ısıtma:** MCP `initialize` sonrası proje türüne uygun dil sunucusu başlatılır; hazır olunca 400 dosyaya kadar projelerde semboller önceden çekilir. Dil sunucusu 10 saniye istek almadıysa kapatılıp belleği boşaltılır (`GLYPH_LSP_IDLE_SECS`); sembol önbelleği diskte kaldığı için ortak aramalar dil sunucusu olmadan hızlı çalışmaya devam eder, yalnızca referans/tanılama gibi işlemler sunucuyu gerektiğinde yeniden başlatır.
+- **Proxy + daemon:** İlk MCP oturumu proje başına arka planda tek bir daemon başlatır; sonraki oturumlar aynı sıcak daemon'a bağlanır. `FASTFIND_NO_DAEMON=1` ile eski her-süreç-kendi-sunucusu moduna dönülür.
+- **Daemon güvenliği:** Soket `$XDG_RUNTIME_DIR/fastfind/` (yoksa `/tmp/fastfind-<uid>/`) altında yalnız kullanıcıya ait 0700 dizinde ve 0600 soketle tutulur. Son istemci ayrıldıktan sonra varsayılan 900 saniye boşta kalınca kapanır.
+- **Hafıza:** Semboller `FASTFIND_CACHE_DIR` (yoksa `$XDG_CACHE_HOME/fastfind` veya `~/.cache/fastfind`) altında proje başına saklanır. Dizin 0700, dosyalar 0600 izinlidir; symlink kaçışları reddedilir; 32 MiB üstü hafızalar yazılmaz.
+- **Arka plan ısıtma:** MCP `initialize` sonrası proje türüne uygun dil sunucusu başlatılır; hazır olunca 400 dosyaya kadar projelerde semboller önceden çekilir. Dil sunucusu 10 saniye istek almadıysa kapatılıp belleği boşaltılır (`FASTFIND_LSP_IDLE_SECS`); sembol önbelleği diskte kaldığı için ortak aramalar dil sunucusu olmadan hızlı çalışmaya devam eder, yalnızca referans/tanılama gibi işlemler sunucuyu gerektiğinde yeniden başlatır.
 
-Paylaşılan daemon'da `activate_project` birden çok oturumu etkilememesi için kapalıdır; proje değiştirmek için hedef projeyle doğrudan başlatın veya `GLYPH_NO_DAEMON=1` kullanın. Proje ayarları (`.serena/project.yml` vb.) veya ilgili ortam değişkenleri değişince yeni oturumlar otomatik yeni daemon başlatır. Kalıcı daemon yalnız Unix/Linux/macOS'ta çalışır; Windows'ta doğrudan yerel mod kullanılır.
+Paylaşılan daemon'da `activate_project` birden çok oturumu etkilememesi için kapalıdır; proje değiştirmek için hedef projeyle doğrudan başlatın veya `FASTFIND_NO_DAEMON=1` kullanın. Proje ayarları (`.serena/project.yml` vb.) veya ilgili ortam değişkenleri değişince yeni oturumlar otomatik yeni daemon başlatır. Kalıcı daemon yalnız Unix/Linux/macOS'ta çalışır; Windows'ta doğrudan yerel mod kullanılır.
 
 ## Proje ayarları ve bellekler
 
@@ -155,21 +162,23 @@ Paylaşılan daemon'da `activate_project` birden çok oturumu etkilememesi için
 - `project_name`, `language_servers` (ör. `rust`, `rust_analyzer`, `typescript`, `python`, `go`, `cpp`, `clangd`, `ruby`, `bash`), `ignored_paths`, `excluded_tools`, `read_only`, `line_ending`, `initial_prompt`
 - `read_only_memory_patterns`, `ignored_memory_patterns`
 
-Proje bellekleri `.serena/memories/` altında `.md` dosyaları olarak tutulur; isimler `konu/alt_konu` biçiminde alt klasörlenebilir. `global/` önekli bellekler `~/.serena/memories/global/` altında salt okunurdur (`GLYPH_HOME`, yoksa `SERENA_HOME` ile kök değiştirilebilir).
+Proje bellekleri `.serena/memories/` altında `.md` dosyaları olarak tutulur; isimler `konu/alt_konu` biçiminde alt klasörlenebilir. `.serena` dizin adı Serena uyumluluğu için korunur. `global/` önekli bellekler `~/.serena/memories/global/` altında salt okunurdur (`FASTFIND_HOME`, yoksa `SERENA_HOME` ile kök değiştirilebilir).
 
 ## Ortam değişkenleri
 
 | Değişken | Etki |
 | --- | --- |
-| `GLYPH_<DIL>_BIN` | İlgili dil sunucusunun tam yolu (`RUST`, `TYPESCRIPT`, `PYTHON`, `GO`, `CPP`, `RUBY`, `BASH`) |
-| `GLYPH_REFS_BACKEND` | Referans arama motoru: `auto` (varsayılan, karar motoru), `lsp` veya `native` |
-| `GLYPH_CACHE_DIR` | Kalıcı sembol hafızası dizini |
-| `GLYPH_NO_WARMUP=1` | Arka plan dil sunucusu başlatma ve ön yüklemeyi kapatır |
-| `GLYPH_NO_DAEMON=1` | Paylaşılan daemon yerine her süreç kendi sunucusunu kullanır |
-| `GLYPH_DAEMON_IDLE_SECS` | Daemon'un boşta kapanma süresi (varsayılan 900) |
-| `GLYPH_LSP_IDLE_SECS` | Dil sunucusunun boşta kapatılma süresi (varsayılan 10; `0` kapatır) |
-| `GLYPH_LOG=1` | Dil sunucusu stderr ve protokol günlüklerini açar |
-| `GLYPH_HOME` | `.serena`/global bellek kökü (varsayılan `~/.serena`; `SERENA_HOME` da kabul edilir) |
+| `FASTFIND_<DIL>_BIN` | İlgili dil sunucusunun tam yolu (`RUST`, `TYPESCRIPT`, `PYTHON`, `GO`, `CPP`, `RUBY`, `BASH`) |
+| `FASTFIND_REFS_BACKEND` | Referans arama motoru: `auto` (varsayılan, karar motoru), `lsp` veya `native` |
+| `FASTFIND_CACHE_DIR` | Kalıcı sembol hafızası dizini |
+| `FASTFIND_NO_WARMUP=1` | Arka plan dil sunucusu başlatma ve ön yüklemeyi kapatır |
+| `FASTFIND_NO_DAEMON=1` | Paylaşılan daemon yerine her süreç kendi sunucusunu kullanır |
+| `FASTFIND_DAEMON_IDLE_SECS` | Daemon'un boşta kapanma süresi (varsayılan 900) |
+| `FASTFIND_LSP_IDLE_SECS` | Dil sunucusunun boşta kapatılma süresi (varsayılan 10; `0` kapatır) |
+| `FASTFIND_LOG=1` | Dil sunucusu stderr ve protokol günlüklerini açar |
+| `FASTFIND_HOME` | `.serena`/global bellek kökü (varsayılan `~/.serena`; `SERENA_HOME` da kabul edilir) |
+
+Eski `GLYPH_*` değişken adları geriye uyumluluk için hâlâ okunur; yeni ayarlarda `FASTFIND_*` kullanın. `FASTFIND_*` tanımlıysa `GLYPH_*` yerine o geçerlidir.
 
 ## Test ve geliştirme
 
@@ -186,11 +195,11 @@ python3 scripts/rust_smoke_test.py     # Rust workspace
 python3 scripts/daemon_smoke_test.py   # Kalıcı daemon (Unix, rust-analyzer)
 
 # Sunucular PATH'te değilse:
-GLYPH_TYPESCRIPT_BIN=/tam/yol/typescript-language-server python3 scripts/smoke_test.py
-GLYPH_RUST_BIN=/tam/yol/rust-analyzer python3 scripts/rust_smoke_test.py
+FASTFIND_TYPESCRIPT_BIN=/tam/yol/typescript-language-server python3 scripts/smoke_test.py
+FASTFIND_RUST_BIN=/tam/yol/rust-analyzer python3 scripts/rust_smoke_test.py
 ```
 
-Duman testleri geçici proje üretir, `target/debug/glyph` (veya `GLYPH_BIN`) binary'sini MCP stdio ile başlatır ve `cargo test` süresini şişirmemek için ayrı çalışır.
+Duman testleri geçici proje üretir, `target/debug/fastfind` (veya `FASTFIND_BIN`) binary'sini MCP stdio ile başlatır ve `cargo test` süresini şişirmemek için ayrı çalışır. Test betikleri `FASTFIND_*` değişkenlerini kullanır; eski `GLYPH_BIN` vb. yalnızca uygulamada geriye uyumludur.
 
 ### Proje yapısı
 
@@ -219,7 +228,7 @@ scripts/       TypeScript, Rust ve daemon uçtan uca testleri
 - Push tabanlı tanılamada (`publishDiagnostics`) bildirimlerin sürümü/seq'i takip edilir; hedef sürüme uygun bildirim gelene kadar en fazla 2 saniye beklenir. Pull destekleyen sunucuda istek hata/zaman aşımına düşerse boş sonuç yerine açık hata döner.
 - Bir dil sunucusu kurulu değilse ilgili dilin araçları anlaşılır bir kurulum hatası verir; `get_current_config` eksik sunucuyu `not installed` olarak gösterir.
 - Dil sunucusu yeni başlatıldıysa veya hâlâ indeksleme yapıyorsa çapraz dosya referans ve yeniden adlandırma sonuçları ilk istekte eksik olabilir; bir süre sonra tekrar deneyin.
-- Yerel referans motoru tip bilgisi kullanmaz; çakışmalı adlarda otomatik mod LSP'ye yönlenir. `GLYPH_REFS_BACKEND=native` zorlandığında aynı adlı farklı semboller ve istisnai JSX metinleri yanlış eşleşebilir.
+- Yerel referans motoru tip bilgisi kullanmaz; çakışmalı adlarda otomatik mod LSP'ye yönlenir. `FASTFIND_REFS_BACKEND=native` zorlandığında aynı adlı farklı semboller ve istisnai JSX metinleri yanlış eşleşebilir.
 - Regex değiştirmede aşırı eşleşme (ambiguous) tespiti yapılmaz; eşleşme sayısı yalnızca `allow_multiple_occurrences` ile denetlenir.
 - `line_ending` proje ayarı okunur ancak dosya yazımlarında satır sonu dönüşümü uygulanmaz.
 - `language_servers` yapılandırılmış ama hiçbiri desteklenmiyorsa o diller için sembol araçları çalışmaz ve anlaşılır bir hata verir; `get_current_config` ham yapılandırmayı gösterir.

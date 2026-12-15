@@ -21,12 +21,14 @@ pub enum RefsBackend {
 }
 
 pub fn backend_from_env() -> Result<RefsBackend> {
-    let raw = std::env::var("GLYPH_REFS_BACKEND").unwrap_or_default();
+    let raw = crate::fsutil::env_compat("REFS_BACKEND").unwrap_or_default();
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => Ok(RefsBackend::Auto),
         "lsp" => Ok(RefsBackend::Lsp),
         "native" => Ok(RefsBackend::Native),
-        other => bail!("Invalid GLYPH_REFS_BACKEND='{other}'; expected auto, lsp, or native"),
+        other => bail!(
+            "Invalid FASTFIND_REFS_BACKEND (or GLYPH_REFS_BACKEND)='{other}'; expected auto, lsp, or native"
+        ),
     }
 }
 
@@ -1192,8 +1194,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("glyph-refs-{tag}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "fastfind-refs-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

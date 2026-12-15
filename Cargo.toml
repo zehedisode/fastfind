@@ -1,11 +1,20 @@
 [package]
-name = "glyph"
+name = "fastfind"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Glyph: fast, single-binary semantic code toolkit over LSP (MCP server)"
+description = "FastFind (FF): fast, single-binary semantic code toolkit over LSP (MCP server)"
 readme = "README.md"
 license = "MIT"
+default-run = "fastfind"
+
+[[bin]]
+name = "fastfind"
+path = "src/main.rs"
+
+[[bin]]
+name = "ff"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

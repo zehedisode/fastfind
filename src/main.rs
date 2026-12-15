@@ -18,7 +18,7 @@ use crate::engine::Engine;
 
 fn print_help() {
     println!(
-        "glyph {} - fast semantic code toolkit over LSP (MCP server)\n\nUSAGE:\n  glyph [start-mcp-server] [--project <PATH>] [--project-from-cwd]\n\nOPTIONS:\n  -p, --project <PATH>   Project directory to activate (default: current directory)\n      --project-from-cwd Use the current working directory as project\n  -V, --version          Print version\n  -h, --help             Print this help\n\nThe server speaks MCP over stdio (newline-delimited JSON-RPC).",
+        "FastFind (FF) {} - fast semantic code toolkit over LSP (MCP server)\n\nUSAGE:\n  fastfind [start-mcp-server] [--project <PATH>] [--project-from-cwd]\n  ff [start-mcp-server] [--project <PATH>] [--project-from-cwd]\n    (FF shortcut: identical to fastfind)\n\nOPTIONS:\n  -p, --project <PATH>   Project directory to activate (default: current directory)\n      --project-from-cwd Use the current working directory as project\n  -V, --version          Print version\n  -h, --help             Print this help\n\nThe server speaks MCP over stdio (newline-delimited JSON-RPC).",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -37,7 +37,7 @@ fn parse_args() -> Result<Option<PathBuf>> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("glyph {}", env!("CARGO_PKG_VERSION"));
+                println!("fastfind {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "start-mcp-server" | "mcp" | "serve" => {}
@@ -66,7 +66,7 @@ fn parse_args() -> Result<Option<PathBuf>> {
             | "--enable-gui-log-window" => {}
             other if other.starts_with('-') => {
                 // Ignore unknown flags with a warning on stderr to keep stdout clean for MCP.
-                eprintln!("glyph: ignoring unknown option {other}");
+                eprintln!("fastfind: ignoring unknown option {other}");
             }
             _ => {}
         }
@@ -83,7 +83,7 @@ async fn main() {
     #[cfg(unix)]
     if std::env::args().nth(1).as_deref() == Some("__mcp-daemon") {
         if let Err(e) = daemon::run_daemon_from_args().await {
-            eprintln!("glyph: daemon error: {e:#}");
+            eprintln!("fastfind: daemon error: {e:#}");
             std::process::exit(1);
         }
         return;
@@ -91,18 +91,18 @@ async fn main() {
     let project = match parse_args() {
         Ok(Some(p)) => p,
         Ok(None) => {
-            eprintln!("glyph: no project directory given");
+            eprintln!("fastfind: no project directory given");
             std::process::exit(2);
         }
         Err(e) => {
-            eprintln!("glyph: {e}");
+            eprintln!("fastfind: {e}");
             std::process::exit(2);
         }
     };
     let cwd = match env::current_dir() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("glyph: cannot determine current directory: {e}");
+            eprintln!("fastfind: cannot determine current directory: {e}");
             std::process::exit(2);
         }
     };
@@ -114,7 +114,7 @@ async fn main() {
     #[cfg(unix)]
     if let Some(stream) = daemon::connect_or_start(&abs_project).await {
         if let Err(e) = daemon::run_proxy(stream).await {
-            eprintln!("glyph: MCP proxy error: {e:#}");
+            eprintln!("fastfind: MCP proxy error: {e:#}");
             std::process::exit(1);
         }
         return;
@@ -123,14 +123,14 @@ async fn main() {
     let engine = match Engine::new(&project, cwd) {
         Ok(en) => en,
         Err(e) => {
-            eprintln!("glyph: failed to initialize project: {e:#}");
+            eprintln!("fastfind: failed to initialize project: {e:#}");
             std::process::exit(1);
         }
     };
     let result = mcp::run_stdio(engine.clone()).await;
     engine.shutdown().await;
     if let Err(e) = result {
-        eprintln!("glyph: MCP server error: {e:#}");
+        eprintln!("fastfind: MCP server error: {e:#}");
         std::process::exit(1);
     }
 }

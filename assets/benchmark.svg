@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-label="glyph ve Serena referans arama hızı karşılaştırması">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-label="FastFind (FF) ve Serena referans arama hızı karşılaştırması">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#070b17"/>
@@ -34,7 +34,7 @@
     <rect x="0" y="0" width="520" height="196" rx="18" fill="#0a1428" stroke="#0ea5e9" stroke-opacity="0.55" stroke-width="1.5"/>
     <rect x="0" y="0" width="520" height="196" rx="18" fill="none" stroke="url(#good)" stroke-opacity="0.35" filter="url(#shine)"/>
     <circle cx="38" cy="38" r="8" fill="#22d3ee"/>
-    <text x="58" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="650" fill="#e0f2fe">glyph</text>
+    <text x="58" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="650" fill="#e0f2fe">FastFind (FF)</text>
     <text x="492" y="44" text-anchor="end" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#7dd3fc">yerel indeks + karar motoru</text>
 
     <text x="34" y="112" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="46" font-weight="750" fill="url(#good)">1,2 ms</text>

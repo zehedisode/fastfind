@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""glyph duman testi (stdlib only).
+"""fastfind duman testi (stdlib only).
 
 Gecici bir TypeScript projesi uretir, derlenmis binary'yi MCP stdio ile calistirir
 ve temel araclari uctan uca dogrular. typescript-language-server yoksa atlar.
@@ -19,12 +19,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def find_binary():
-    env = os.environ.get("GLYPH_BIN")
+    env = os.environ.get("FASTFIND_BIN")
     if env and Path(env).is_file():
         return env
     for candidate in (
-        ROOT / "target" / "debug" / "glyph",
-        ROOT / "target" / "release" / "glyph",
+        ROOT / "target" / "debug" / "fastfind",
+        ROOT / "target" / "release" / "fastfind",
     ):
         if candidate.is_file():
             return str(candidate)
@@ -32,7 +32,7 @@ def find_binary():
 
 
 def find_typescript_server():
-    env = os.environ.get("GLYPH_TYPESCRIPT_BIN")
+    env = os.environ.get("FASTFIND_TYPESCRIPT_BIN")
     if env and Path(env).is_file():
         return env
     found = shutil.which("typescript-language-server")
@@ -97,7 +97,7 @@ class Client:
             text=True,
             encoding="utf-8",
             cwd="/tmp",
-            env={**os.environ, "GLYPH_NO_DAEMON": "1"},
+            env={**os.environ, "FASTFIND_NO_DAEMON": "1"},
         )
         self.id = 0
 
@@ -151,19 +151,19 @@ def main():
     binary = find_binary()
     if not binary:
         print(
-            "glyph binary bulunamadi; once 'cargo build' calistirin.",
+            "fastfind binary bulunamadi; once 'cargo build' calistirin.",
             file=sys.stderr,
         )
         return 2
     ts_server = find_typescript_server()
     if not ts_server:
         print(
-            "SKIP: typescript-language-server bulunamadi (GLYPH_TYPESCRIPT_BIN ayarlayin)."
+            "SKIP: typescript-language-server bulunamadi (FASTFIND_TYPESCRIPT_BIN ayarlayin)."
         )
         return 0
-    os.environ["GLYPH_TYPESCRIPT_BIN"] = ts_server
+    os.environ["FASTFIND_TYPESCRIPT_BIN"] = ts_server
 
-    tmp = Path(tempfile.mkdtemp(prefix="glyph-smoke-"))
+    tmp = Path(tempfile.mkdtemp(prefix="fastfind-smoke-"))
     proj = tmp / "project"
     proj2 = tmp / "project2"
     write_fixture(proj)

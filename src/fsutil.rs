@@ -1,4 +1,4 @@
-//! Filesystem helpers for the glyph toolkit: root-scoped path resolution,
+//! Filesystem helpers for the fastfind toolkit: root-scoped path resolution,
 //! ignore-aware project walking, fnmatch/glob matching, directory listing and
 //! regex-based pattern search. Mirrors the Serena (Python) tool semantics.
 
@@ -9,6 +9,13 @@ use regex::Regex;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
+
+/// Yeni `FASTFIND_*` değişkenini okur; tanımlı değilse eski `GLYPH_*` adına düşer.
+pub fn env_compat(name: &str) -> Option<String> {
+    std::env::var(format!("FASTFIND_{name}"))
+        .ok()
+        .or_else(|| std::env::var(format!("GLYPH_{name}")).ok())
+}
 
 /// Directories that are always skipped by every tool, in addition to any
 /// user-provided ignore patterns.

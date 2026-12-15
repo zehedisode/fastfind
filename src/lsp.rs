@@ -155,7 +155,7 @@ fn env_override(env_names: &[&str]) -> Option<PathBuf> {
 fn typescript_static_candidates() -> Vec<PathBuf> {
     let rel = "language_servers/static/TypeScriptLanguageServer/ts-lsp/node_modules/.bin/typescript-language-server";
     let mut homes: Vec<PathBuf> = Vec::new();
-    for key in ["SERENA_HOME", "GLYPH_HOME"] {
+    for key in ["FASTFIND_HOME", "GLYPH_HOME", "SERENA_HOME"] {
         if let Ok(h) = std::env::var(key) {
             let t = h.trim();
             if !t.is_empty() {
@@ -178,13 +178,15 @@ fn typescript_static_candidates() -> Vec<PathBuf> {
     homes.into_iter().map(|h| h.join(rel)).collect()
 }
 
-fn resolve_typescript_server(env_key: &str) -> Option<PathBuf> {
-    if let Ok(v) = std::env::var(env_key) {
-        let t = v.trim();
-        if !t.is_empty() {
-            let p = PathBuf::from(t);
-            if is_executable_file(&p) {
-                return Some(p);
+fn resolve_typescript_server(env_keys: &[&str]) -> Option<PathBuf> {
+    for env_key in env_keys {
+        if let Ok(v) = std::env::var(env_key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                let p = PathBuf::from(t);
+                if is_executable_file(&p) {
+                    return Some(p);
+                }
             }
         }
     }
@@ -222,8 +224,8 @@ fn rust_analyzer_works(binary: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_rust_analyzer(env_key: &str) -> Result<PathBuf> {
-    if let Some(p) = env_override(&[env_key]) {
+fn resolve_rust_analyzer(env_keys: &[&str]) -> Result<PathBuf> {
+    if let Some(p) = env_override(env_keys) {
         if rust_analyzer_works(&p) {
             return Ok(p);
         }
@@ -271,7 +273,10 @@ fn python_args_for(binary: &Path) -> Vec<String> {
 /// Sunucu anahtarı için çalıştırılabilir dosya ve argümanları bul.
 pub fn resolve_server(server_key: &str) -> Result<ServerConfig> {
     let key = server_key.trim();
-    let env_key = format!("GLYPH_{}_BIN", key.to_ascii_uppercase());
+    let suffix = key.to_ascii_uppercase();
+    let env_key = format!("FASTFIND_{suffix}_BIN");
+    let legacy_env_key = format!("GLYPH_{suffix}_BIN");
+    let env_keys = [env_key.as_str(), legacy_env_key.as_str()];
 
     let make = |binary: PathBuf, args: Vec<&str>, language_id: &'static str| ServerConfig {
         key: key.to_string(),
@@ -282,17 +287,22 @@ pub fn resolve_server(server_key: &str) -> Result<ServerConfig> {
 
     match key {
         "rust" => {
-            let binary = resolve_rust_analyzer(&env_key)?;
+            let binary = resolve_rust_analyzer(&env_keys)?;
             Ok(make(binary, vec![], "rust"))
         }
         "typescript" => {
-            let binary = resolve_typescript_server(&env_key).with_context(|| {
+            let binary = resolve_typescript_server(&env_keys).with_context(|| {
                 "typescript-language-server not found; install with: npm install -g typescript typescript-language-server"
             })?;
             Ok(make(binary, vec!["--stdio"], "typescript"))
         }
         k if k == "python" || k.starts_with("python_") => {
-            if let Some(p) = env_override(&[&env_key, "GLYPH_PYTHON_BIN"]) {
+            if let Some(p) = env_override(&[
+                env_key.as_str(),
+                legacy_env_key.as_str(),
+                "FASTFIND_PYTHON_BIN",
+                "GLYPH_PYTHON_BIN",
+            ]) {
                 let owned = python_args_for(&p);
                 let args: Vec<&str> = owned.iter().map(String::as_str).collect();
                 return Ok(make(p, args, "python"));
@@ -369,7 +379,7 @@ pub fn resolve_server(server_key: &str) -> Result<ServerConfig> {
             )
         }
         "go" => {
-            let binary = env_override(&[&env_key])
+            let binary = env_override(&env_keys)
                 .or_else(|| which("gopls"))
                 .with_context(
                     || "gopls not found; install with: go install golang.org/x/tools/gopls@latest",
@@ -377,7 +387,7 @@ pub fn resolve_server(server_key: &str) -> Result<ServerConfig> {
             Ok(make(binary, vec![], "go"))
         }
         "cpp" => {
-            let binary = env_override(&[&env_key])
+            let binary = env_override(&env_keys)
                 .or_else(|| which("clangd"))
                 .with_context(
                     || "clangd not found; install with: apt install clangd (or brew install llvm)",
@@ -385,7 +395,12 @@ pub fn resolve_server(server_key: &str) -> Result<ServerConfig> {
             Ok(make(binary, vec![], "cpp"))
         }
         "ruby" => {
-            if let Some(p) = env_override(&[&env_key, "GLYPH_RUBY_BIN"]) {
+            if let Some(p) = env_override(&[
+                env_key.as_str(),
+                legacy_env_key.as_str(),
+                "FASTFIND_RUBY_BIN",
+                "GLYPH_RUBY_BIN",
+            ]) {
                 let name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -408,7 +423,7 @@ pub fn resolve_server(server_key: &str) -> Result<ServerConfig> {
             )
         }
         "bash" => {
-            let binary = env_override(&[&env_key])
+            let binary = env_override(&env_keys)
                 .or_else(|| which("bash-language-server"))
                 .with_context(|| "bash-language-server not found; install with: npm install -g bash-language-server")?;
             Ok(make(binary, vec!["start"], "bash"))
@@ -715,8 +730,8 @@ impl LspClient {
             in_flight: AtomicUsize::new(0),
         });
 
-        // stderr'i tüket; GLYPH_LOG=1 ise stderr'e aktar.
-        let log = std::env::var("GLYPH_LOG").is_ok_and(|v| v == "1");
+        // stderr'i tüket; FASTFIND_LOG=1 (veya eski GLYPH_LOG=1) ise stderr'e aktar.
+        let log = crate::fsutil::env_compat("LOG").is_some_and(|v| v == "1");
         let skey = server.key.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
@@ -881,7 +896,7 @@ impl LspClient {
         };
         let init_params = json!({
             "processId": std::process::id(),
-            "clientInfo": {"name": "glyph", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name": "fastfind", "version": env!("CARGO_PKG_VERSION")},
             "rootUri": file_uri(root),
             "rootPath": root.to_string_lossy(),
             "workspaceFolders": [{"uri": file_uri(root), "name": root_name}],

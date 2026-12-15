@@ -90,7 +90,7 @@ pub struct Project {
 }
 
 fn serena_home() -> Result<PathBuf> {
-    for key in ["GLYPH_HOME", "SERENA_HOME"] {
+    for key in ["FASTFIND_HOME", "GLYPH_HOME", "SERENA_HOME"] {
         if let Ok(h) = env::var(key)
             && !h.trim().is_empty()
         {
