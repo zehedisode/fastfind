@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="280" viewBox="0 0 1200 280" role="img" aria-label="serena-rs">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="280" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="280" rx="18" fill="url(#grid)"/>
+  <circle cx="1040" cy="40" r="180" fill="#6366f1" opacity="0.12"/>
+  <circle cx="1120" cy="250" r="140" fill="#38bdf8" opacity="0.10"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <text x="64" y="116" font-size="72" font-weight="700" fill="#f8fafc" letter-spacing="-2">serena<tspan fill="url(#accent)">-rs</tspan></text>
+    <text x="66" y="160" font-size="23" fill="#cbd5e1">Tek binary · LSP destekli anlamsal kod araç seti · MCP sunucusu</text>
+    <g font-size="15" fill="#e2e8f0">
+      <rect x="66" y="194" width="128" height="34" rx="17" fill="#0f172a" stroke="#334155"/>
+      <text x="130" y="216" text-anchor="middle">Rust 1.88+</text>
+      <rect x="206" y="194" width="118" height="34" rx="17" fill="#0f172a" stroke="#334155"/>
+      <text x="265" y="216" text-anchor="middle">30 MCP aracı</text>
+      <rect x="336" y="194" width="170" height="34" rx="17" fill="#0f172a" stroke="#334155"/>
+      <text x="421" y="216" text-anchor="middle">Kalıcı sıcak daemon</text>
+      <rect x="518" y="194" width="182" height="34" rx="17" fill="#0f172a" stroke="#334155"/>
+      <text x="609" y="216" text-anchor="middle">7 dil · LSP istemcisi</text>
+    </g>
+  </g>
+  <g transform="translate(885 82)" opacity="0.9">
+    <rect x="0" y="0" width="240" height="126" rx="14" fill="#0f172a" stroke="#334155"/>
+    <circle cx="24" cy="22" r="5" fill="#f87171"/>
+    <circle cx="42" cy="22" r="5" fill="#fbbf24"/>
+    <circle cx="60" cy="22" r="5" fill="#34d399"/>
+    <g font-family="ui-monospace, Menlo, Consolas, monospace" font-size="14" fill="#94a3b8">
+      <text x="22" y="56" fill="#7dd3fc">$ serena-rs</text>
+      <text x="22" y="80">find_symbol "ValidationError"</text>
+      <text x="22" y="104" fill="#a7f3d0">1-2 ms · önbellekten</text>
+    </g>
+  </g>
+</svg>
