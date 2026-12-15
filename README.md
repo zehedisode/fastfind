@@ -5,24 +5,45 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange?logo=rust&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-stdio-6366f1)
-![Tests](https://img.shields.io/badge/tests-62%20birim%20%C2%B7%2033%20u%C3%A7tan%20uca-brightgreen)
+![Release](https://img.shields.io/badge/release-v0.1.0-22c55e)
+![Speed](https://img.shields.io/badge/referans%20arama-0%2C6%20ms%20s%C4%B1cak-brightgreen)
+![Tests](https://img.shields.io/badge/tests-67%20birim%20%C2%B7%2018%20u%C3%A7tan%20uca-brightgreen)
 
-LSP (dil sunucusu) üzerinden çalışan, tek binary'lik anlamsal kod araç seti ve MCP (Model Context Protocol) sunucusu. Editörler ve kod ajanları stdio üzerinden JSON-RPC ile bağlanır; dosya okuma, sembol arama, referans bulma, sembol düzenleme, çoklu dosya değiştirme, bellek ve komut çalıştırma araçlarını tek çatı altında sunar.
+LSP (dil sunucusu) ve hızlı yerel referans motoru üzerinden çalışan, tek binary'lik anlamsal kod araç seti ve MCP (Model Context Protocol) sunucusu. Editörler ve kod ajanları stdio üzerinden JSON-RPC ile bağlanır; dosya okuma, sembol arama, referans bulma, sembol düzenleme, çoklu dosya değiştirme, bellek ve komut çalıştırma araçlarını tek çatı altında sunar.
 
 Satır numaraları 0 tabanlıdır; semboller `Sinif/metot` biçiminde `/` ayraçlı isim yollarıyla adreslenir; `relative_path` proje köküne göredir. Proje ayarları ve bellekler Serena ile uyumludur (`.serena/project.yml`, `.serena/memories/`).
 
 ## Öne çıkanlar
 
-- **Tek binary:** Dil sunucuları dışında bağımlılık yok; `cargo build --release` sonrası ~3,5 MB tek çalıştırılabilir dosya.
+- **Tek binary:** Dil sunucuları dışında bağımlılık yok; `cargo build --release` sonrası ~3,6 MB tek çalıştırılabilir dosya.
 - **30 MCP aracı:** Sembol gezintisi, referans/uygulama/tip hiyerarşisi, sembol düzenleme, regex arama-değiştirme, bellek yönetimi ve kabuk.
-- **Kalıcı sıcak daemon:** Aynı proje için yeni oturumlar dil sunucusunu ve hafızayı yeniden başlatmaz; ikinci oturumda ilk referans ~4 ms.
+- **Hızlı referans motoru:** Bellek içi artımlı indeks, dosya başına mtime + boyut denetimi, yorum/metin eleme, paralel tarama ve 32 MiB üst sınır. Soğuk ilk çağrı ~13 ms, sıcak ~0,6-1,2 ms.
+- **Akıllı karar motoru:** Sembol adı ve türü projede tekse yerel motora, aynı ad ve türden birden fazla tanım varsa tip-bilgili LSP'ye gider; `GLYPH_REFS_BACKEND` ile `auto` / `lsp` / `native` zorlanabilir.
+- **Kalıcı sıcak daemon:** Aynı proje için yeni oturumlar dil sunucusunu, referans indeksini ve hafızayı yeniden başlatmaz.
 - **Disk sembol hafızası:** Dosya değişikliği (mtime + boyut) denetimiyle semboller kalıcı saklanır; arka planda ön yükleme yapılır.
-- **Hızlı ve dayanıklı LSP katmanı:** Rust-analyzer için hazır olma sinyali beklenir, ölen sunucu otomatik yeniden başlatılır, geçici sunucu iptalleri yeniden denenir, tanılama pull/push yarışı yönetilir.
+- **Hızlı ve dayanıklı LSP katmanı:** TypeScript sunucusu `GLYPH_TYPESCRIPT_BIN` → PATH → Serena statik kurulumu sırasıyla otomatik bulunur; Rust-analyzer için hazır olma sinyali beklenir, ölen sunucu otomatik yeniden başlatılır, geçici sunucu iptalleri yeniden denenir, tanılama pull/push yarışı yönetilir.
 - **Güvenli çalışma alanı:** Proje kökü dışına çıkan yollar, symlink kaçışları, bellek yolu kaçışları ve workspace edit sınırları denetlenir.
 
 ## Hız karşılaştırması
 
-Rust projesi (20 `.rs` dosyası), aynı makinede orijinal Serena 2.1.0 ile 3 tekrarlı medyan:
+### Referans arama: TypeScript (271 dosya, ~2 MB)
+
+![glyph ve Serena referans arama karşılaştırması](assets/benchmark.svg)
+
+Aynı makinede, aynı sembolde (`parseMoneyInput`) 10 sıcak çağrı ve bir soğuk çağrı:
+
+| Senaryo | glyph | Serena | Fark |
+|---|---:|---:|---:|
+| İlk (soğuk) `find_referencing_symbols` | ~13 ms | ~16,5 sn | ~1265× |
+| Sıcak medyan | 1,2 ms | 224 ms | ~187× |
+| Sıcak p95 | 1,5 ms | 339 ms | ~226× |
+| Çakışmalı sembol (`Button`) ilk / sıcak | 2,75 sn / 47,6 ms | 12,1 sn / 782 ms | ~4× / ~16× |
+
+Çakışmalı sembolde karar motoru otomatik olarak LSP'ye gider ve sonuç LSP ile birebir aynıdır; ölçümler makine yüküne göre değişebilir.
+
+### Sembol ve arama araçları: Rust (20 `.rs` dosyası)
+
+Aynı makinede orijinal Serena 2.1.0 ile 3 tekrarlı medyan:
 
 | Senaryo | glyph | Serena 2.1.0 |
 |---|---:|---:|
@@ -35,9 +56,26 @@ Rust projesi (20 `.rs` dosyası), aynı makinede orijinal Serena 2.1.0 ile 3 tek
 | `replace_in_files` (dry-run) | 28 ms | 225 ms |
 | Yeni oturumda daemon ile ilk referans | ~4 ms | — |
 
-Soğuk ilk çağrı her iki tarafta da dil sunucusunun ilk yüklenmesini beklediği için ~4-5 saniyedir; kalıcı daemon ve disk hafızası sonraki oturumlarda bu maliyeti ortadan kaldırır.
+## Referans motoru nasıl çalışır?
+
+- **Yerel motor (`src/refs.rs`):** Dosyalar `ignore` kurallarına (`.gitignore`, `ignored_paths`) uyarak taranır; yorumlar ve metinler atlanır, tanımlayıcılar dosya başına haritada tutulur. Dosya tarihi/boyutu değişmediyse yeniden okunmaz; silinen dosya indeksten düşer, yeni/değişen dosyalar `JoinSet` ile paralel işlenir.
+- **Karar motoru:** Otomatik modda hedef sembolün adı ve türü tüm sembol hafızasında taranır. Tek tanım varsa hızlı yerel motor, çakışma varsa LSP kullanılır; LSP açılamazsa yerel motora düşülür.
+- **LSP yolu:** TypeScript dil sunucusu proje dosyalarını değişenler üzerinden önbellekli senkronize eder; böylece ilk çağrı ~2-3 saniye, sıcak çağrılar ~20-50 ms sürer ve çapraz dosya sonuçları eksiksiz olur.
+- **Geri dönüş:** `GLYPH_REFS_BACKEND=auto` (varsayılan), `lsp` veya `native`. `native` tip bilgisi gerektirmeyen en hızlı yoldur; yorum/metin dışındaki eşleşmelerde aynı adlı farklı sembolleri ayırt etmez.
 
 ## Kurulum
+
+### Hazır binary (Linux x86_64)
+
+[Son sürümü indir](https://github.com/zehedisode/glyph/releases/latest) (`glyph-linux-x86_64`), çalıştırma izni ver ve PATH'e ekle:
+
+```bash
+chmod +x glyph-linux-x86_64
+sudo mv glyph-linux-x86_64 /usr/local/bin/glyph
+glyph --version
+```
+
+### Kaynaktan derleme
 
 ```bash
 git clone https://github.com/zehedisode/glyph.git
@@ -47,7 +85,7 @@ cargo build --release
 
 Binary: `target/release/glyph`. Rust 1.88 veya üzeri gerekir.
 
-Dil sunucuları binary'ye gömülü değildir; kullanacağınız dilin sunucusunu PATH'e kurun. Her sunucu için `GLYPH_<ANAHTAR>_BIN` ortam değişkeniyle tam yol da verilebilir.
+Dil sunucuları binary'ye gömülü değildir; kullanacağınız dilin sunucusunu PATH'e kurun. Her sunucu için `GLYPH_<ANAHTAR>_BIN` ortam değişkeniyle tam yol da verilebilir. TypeScript için Serena'nın statik kurulum yolu (`~/.serena/language_servers/static/TypeScriptLanguageServer/ts-lsp/...`) da otomatik denenir.
 
 | Dil | Sunucu (PATH'te aranır) | Kurulum örneği | Ortam değişkeni |
 | --- | --- | --- | --- |
@@ -95,7 +133,9 @@ flowchart LR
     B -->|Unix soketi| D[Proje daemon'u]
     D --> E[Engine + araçlar]
     E --> F[Kalıcı sembol hafızası]
-    E --> G[LSP istemcisi]
+    E --> K{Karar motoru}
+    K -->|tek tanım / LSP yok| N[Yerel referans indeksi]
+    K -->|çakışma / zorunlu LSP| G[LSP istemcisi]
     G --> H[rust-analyzer]
     G --> I[typescript-language-server]
     G --> J[diğer dil sunucuları]
@@ -122,6 +162,7 @@ Proje bellekleri `.serena/memories/` altında `.md` dosyaları olarak tutulur; i
 | Değişken | Etki |
 | --- | --- |
 | `GLYPH_<DIL>_BIN` | İlgili dil sunucusunun tam yolu (`RUST`, `TYPESCRIPT`, `PYTHON`, `GO`, `CPP`, `RUBY`, `BASH`) |
+| `GLYPH_REFS_BACKEND` | Referans arama motoru: `auto` (varsayılan, karar motoru), `lsp` veya `native` |
 | `GLYPH_CACHE_DIR` | Kalıcı sembol hafızası dizini |
 | `GLYPH_NO_WARMUP=1` | Arka plan dil sunucusu başlatma ve ön yüklemeyi kapatır |
 | `GLYPH_NO_DAEMON=1` | Paylaşılan daemon yerine her süreç kendi sunucusunu kullanır |
@@ -158,7 +199,8 @@ src/
   main.rs      CLI, MCP stdio proxy ve gizli daemon başlatıcı
   mcp.rs       MCP JSON-RPC protokolü ve akış yöneticisi
   daemon.rs    Proje başına kalıcı Unix soket daemon'u ve güvenliği
-  engine.rs    Araç mantığı, sembol hafızası, arka plan ısıtma
+  engine.rs    Araç mantığı, sembol hafızası, karar motoru, arka plan ısıtma
+  refs.rs      Artımlı yerel referans indeksi ve hızlı tanımlayıcı tarayıcı
   lsp.rs       LSP istemcisi, dil sunucusu yaşam döngüsü, tanılama
   tools.rs     MCP araç şemaları ve yönlendirme
   symbols.rs   Sembol ağacı ayrıştırma, isim yolu eşleştirme
@@ -177,6 +219,7 @@ scripts/       TypeScript, Rust ve daemon uçtan uca testleri
 - Push tabanlı tanılamada (`publishDiagnostics`) bildirimlerin sürümü/seq'i takip edilir; hedef sürüme uygun bildirim gelene kadar en fazla 2 saniye beklenir. Pull destekleyen sunucuda istek hata/zaman aşımına düşerse boş sonuç yerine açık hata döner.
 - Bir dil sunucusu kurulu değilse ilgili dilin araçları anlaşılır bir kurulum hatası verir; `get_current_config` eksik sunucuyu `not installed` olarak gösterir.
 - Dil sunucusu yeni başlatıldıysa veya hâlâ indeksleme yapıyorsa çapraz dosya referans ve yeniden adlandırma sonuçları ilk istekte eksik olabilir; bir süre sonra tekrar deneyin.
+- Yerel referans motoru tip bilgisi kullanmaz; çakışmalı adlarda otomatik mod LSP'ye yönlenir. `GLYPH_REFS_BACKEND=native` zorlandığında aynı adlı farklı semboller ve istisnai JSX metinleri yanlış eşleşebilir.
 - Regex değiştirmede aşırı eşleşme (ambiguous) tespiti yapılmaz; eşleşme sayısı yalnızca `allow_multiple_occurrences` ile denetlenir.
 - `line_ending` proje ayarı okunur ancak dosya yazımlarında satır sonu dönüşümü uygulanmaz.
 - `language_servers` yapılandırılmış ama hiçbiri desteklenmiyorsa o diller için sembol araçları çalışmaz ve anlaşılır bir hata verir; `get_current_config` ham yapılandırmayı gösterir.

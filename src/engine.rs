@@ -39,6 +39,9 @@ use crate::lsp::{self, LspManager};
 use crate::project::Project;
 use crate::symbols::{self, FoundSymbol, LspRange, SymbolNode};
 
+#[path = "refs.rs"]
+mod refs;
+
 const ALL_SERVERS: &[&str] = &["rust", "typescript", "python", "go", "cpp", "ruby", "bash"];
 const DEFAULT_MAX_ANSWER_CHARS: usize = 150_000;
 const SYMBOL_CACHE_VERSION: u64 = 1;
@@ -69,11 +72,55 @@ struct CacheEntry {
     symbols: Arc<Vec<SymbolNode>>,
 }
 
+struct LineCacheEntry {
+    mtime_ns: u128,
+    size: u64,
+    lines: Arc<Vec<String>>,
+}
+
+struct LspSyncState {
+    pid: u32,
+    ptr: usize,
+    files: HashMap<PathBuf, (u128, u64)>,
+    dir_stamps: refs::DirStamps,
+}
+
+fn add_symbol_counts(nodes: &[SymbolNode], counts: &mut HashMap<(String, u32), u32>, delta: i32) {
+    for node in nodes {
+        let key = (node.name.clone(), node.kind);
+        if delta > 0 {
+            *counts.entry(key).or_insert(0) += delta as u32;
+        } else if let Some(c) = counts.get_mut(&key) {
+            let sub = (-delta) as u32;
+            if *c > sub {
+                *c -= sub;
+            } else {
+                counts.remove(&key);
+            }
+        }
+        if !node.children.is_empty() {
+            add_symbol_counts(&node.children, counts, delta);
+        }
+    }
+}
+
+fn build_symbol_counts(cache: &HashMap<PathBuf, CacheEntry>) -> HashMap<(String, u32), u32> {
+    let mut counts = HashMap::new();
+    for entry in cache.values() {
+        add_symbol_counts(&entry.symbols, &mut counts, 1);
+    }
+    counts
+}
+
 pub struct ProjectState {
     pub project: Project,
     lsp: Arc<LspManager>,
     cache: Mutex<HashMap<PathBuf, CacheEntry>>,
+    symbol_counts: Mutex<HashMap<(String, u32), u32>>,
+    line_cache: Mutex<HashMap<PathBuf, LineCacheEntry>>,
     in_flight: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    refs_index: Mutex<Option<refs::RefIndex>>,
+    lsp_synced: Mutex<Option<LspSyncState>>,
     dirty: AtomicBool,
 }
 
@@ -372,11 +419,16 @@ fn write_persisted_symbols(root: &Path, entries: &HashMap<PathBuf, CacheEntry>) 
 impl ProjectState {
     fn new(project: Project, lsp: Arc<LspManager>) -> Self {
         let cache = load_persisted_symbols(&project.root);
+        let symbol_counts = build_symbol_counts(&cache);
         ProjectState {
             project,
             lsp,
             cache: Mutex::new(cache),
+            symbol_counts: Mutex::new(symbol_counts),
+            line_cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            refs_index: Mutex::new(None),
+            lsp_synced: Mutex::new(None),
             dirty: AtomicBool::new(false),
         }
     }
@@ -388,6 +440,46 @@ impl ProjectState {
         (entry.mtime_ns == mtime_ns && entry.size == size).then(|| entry.symbols.clone())
     }
 
+    /// Yalnızca sembol önbelleğinden okur; LSP başlatmaz.
+    async fn cached_symbols(&self, abs: &Path, allow_stale: bool) -> Option<Arc<Vec<SymbolNode>>> {
+        if allow_stale {
+            let cache = self.cache.lock().await;
+            return cache.get(abs).map(|entry| entry.symbols.clone());
+        }
+        let (mtime_ns, size) = file_stamp(abs);
+        let cache = self.cache.lock().await;
+        let entry = cache.get(abs)?;
+        (entry.mtime_ns == mtime_ns && entry.size == size).then(|| entry.symbols.clone())
+    }
+
+    async fn display_lines_file(&self, abs: &Path) -> Arc<Vec<String>> {
+        let (mtime_ns, size) = file_stamp(abs);
+        {
+            let cache = self.line_cache.lock().await;
+            if let Some(entry) = cache.get(abs)
+                && entry.mtime_ns == mtime_ns
+                && entry.size == size
+            {
+                return entry.lines.clone();
+            }
+        }
+        let text = fs::read_to_string(abs).unwrap_or_default();
+        let lines = Arc::new(edits::split_display_lines(&text));
+        let mut cache = self.line_cache.lock().await;
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(
+            abs.to_path_buf(),
+            LineCacheEntry {
+                mtime_ns,
+                size,
+                lines: lines.clone(),
+            },
+        );
+        lines
+    }
+
     async fn cache_insert(
         &self,
         abs: &Path,
@@ -396,14 +488,19 @@ impl ProjectState {
         symbols: Arc<Vec<SymbolNode>>,
     ) {
         let mut cache = self.cache.lock().await;
-        cache.insert(
+        let old = cache.insert(
             abs.to_path_buf(),
             CacheEntry {
                 mtime_ns,
                 size,
-                symbols,
+                symbols: symbols.clone(),
             },
         );
+        let mut counts = self.symbol_counts.lock().await;
+        if let Some(old) = old {
+            add_symbol_counts(&old.symbols, &mut counts, -1);
+        }
+        add_symbol_counts(&symbols, &mut counts, 1);
         self.dirty.store(true, Ordering::Release);
     }
 
@@ -483,9 +580,13 @@ impl ProjectState {
 
     async fn invalidate(&self, abs: &Path) {
         let mut cache = self.cache.lock().await;
-        if cache.remove(abs).is_some() {
+        if let Some(old) = cache.remove(abs) {
             self.dirty.store(true, Ordering::Release);
+            let mut counts = self.symbol_counts.lock().await;
+            add_symbol_counts(&old.symbols, &mut counts, -1);
         }
+        drop(cache);
+        self.line_cache.lock().await.remove(abs);
     }
 
     async fn clear_cache(&self) {
@@ -494,7 +595,14 @@ impl ProjectState {
             cache.clear();
             self.dirty.store(true, Ordering::Release);
         }
+        self.symbol_counts.lock().await.clear();
+        drop(cache);
         self.in_flight.lock().await.clear();
+        if let Some(index) = self.refs_index.lock().await.as_mut() {
+            *index = refs::RefIndex::new();
+        }
+        *self.lsp_synced.lock().await = None;
+        self.line_cache.lock().await.clear();
     }
 }
 
@@ -838,15 +946,12 @@ async fn load_symbol_files(
     Ok(file_symbols)
 }
 
-async fn resolve_unique_symbol(
-    state: &Arc<ProjectState>,
-    abs: &Path,
+fn resolve_unique_in_nodes(
+    nodes: &[SymbolNode],
     pattern: &str,
     rel_for_error: &str,
 ) -> Result<SymbolTarget> {
-    ensure_supported_language_servers(&state.project)?;
-    let nodes = state.document_symbols_file(abs).await?;
-    let matches = symbols::find_matching(&nodes, pattern, false, &[], &[]);
+    let matches = symbols::find_matching(nodes, pattern, false, &[], &[]);
     if matches.is_empty() {
         bail!("No symbol matching '{pattern}' found");
     }
@@ -875,6 +980,351 @@ async fn resolve_unique_symbol(
         matches.len(),
         serde_json::to_string_pretty(&details).unwrap_or_default()
     )
+}
+
+async fn resolve_unique_symbol(
+    state: &Arc<ProjectState>,
+    abs: &Path,
+    pattern: &str,
+    rel_for_error: &str,
+) -> Result<SymbolTarget> {
+    ensure_supported_language_servers(&state.project)?;
+    let nodes = state.document_symbols_file(abs).await?;
+    resolve_unique_in_nodes(&nodes, pattern, rel_for_error)
+}
+
+/// Yerel backend için hedef sembolü LSP başlatmadan çözer: önce güncel,
+/// sonra bayat sembol önbelleği, en son basit metin taraması.
+async fn resolve_native_symbol(
+    state: &Arc<ProjectState>,
+    abs: &Path,
+    pattern: &str,
+    rel_for_error: &str,
+) -> Result<SymbolTarget> {
+    ensure_supported_language_servers(&state.project)?;
+    if let Some(nodes) = state.cached_symbols(abs, false).await {
+        return resolve_unique_in_nodes(&nodes, pattern, rel_for_error);
+    }
+    if let Some(nodes) = state.cached_symbols(abs, true).await {
+        return resolve_unique_in_nodes(&nodes, pattern, rel_for_error);
+    }
+    let text = fs::read_to_string(abs).unwrap_or_default();
+    let raw = pattern
+        .trim_start_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(pattern);
+    let name = raw.split('[').next().unwrap_or(raw).trim();
+    if let Some(pos) = refs::identifier_positions(abs, &text, name)
+        .into_iter()
+        .next()
+    {
+        let range = LspRange {
+            start_line: pos.line,
+            start_char: pos.col,
+            end_line: pos.line,
+            end_char: pos.col + pos.len,
+        };
+        return Ok(SymbolTarget {
+            name: name.to_string(),
+            name_path: pattern.to_string(),
+            kind: 0,
+            range,
+            selection: range,
+        });
+    }
+    bail!("No symbol matching '{pattern}' found")
+}
+
+/// Otomatik backend kararı: aynı ad ve türden birden fazla sembol tanımı
+/// varsa yerel motorun ayırt edemeyeceği çakışma riski vardır; LSP'ye git.
+async fn symbol_name_is_ambiguous(state: &Arc<ProjectState>, name: &str, kind: u32) -> bool {
+    if kind == 0 {
+        return false;
+    }
+    let counts = state.symbol_counts.lock().await;
+    counts
+        .get(&(name.to_string(), kind))
+        .is_some_and(|count| *count > 1)
+}
+
+async fn lsp_reference_locations(
+    state: &Arc<ProjectState>,
+    abs: &Path,
+    relative_path: &str,
+    target: &SymbolTarget,
+) -> Result<Vec<(PathBuf, LspRange)>> {
+    let text = fs::read_to_string(abs)?;
+    let lang = lsp::language_id_for_path(abs)
+        .ok_or_else(|| anyhow!("Unsupported file type: {relative_path}"))?;
+    let client = state.lsp.client_for_path(abs).await?;
+    if matches!(
+        lang,
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact"
+    ) {
+        // TypeScript dil sunucusu yalnızca açıkça bildirilen dosyalar
+        // üzerinden güvenilir çapraz dosya referansı verir; proje dosyalarını
+        // senkronize et. Değişmeyen dizin/dosyalar tekrar okunmaz.
+        ensure_supported_language_servers(&state.project)?;
+        let fams = active_families(&state.project);
+        let exts = extensions_for_families(&fams);
+        let target_key = lsp::server_key_for_language(lang);
+        let client_pid = client.pid();
+        let client_ptr = Arc::as_ptr(&client) as usize;
+        let mut guard = state.lsp_synced.lock().await;
+        let sync = guard.get_or_insert_with(|| LspSyncState {
+            pid: client_pid,
+            ptr: client_ptr,
+            files: HashMap::new(),
+            dir_stamps: HashMap::new(),
+        });
+        if sync.pid != client_pid || sync.ptr != client_ptr {
+            sync.pid = client_pid;
+            sync.ptr = client_ptr;
+            sync.files.clear();
+            sync.dir_stamps.clear();
+        }
+        let dirs_dirty = sync.dir_stamps.is_empty()
+            || sync
+                .dir_stamps
+                .iter()
+                .any(|(p, stamp)| refs::dir_stamp(p).as_ref() != Some(stamp));
+        let files = if dirs_dirty {
+            match refs::walk_files_and_dirs(&state.project.root, state.project.ignored(), &exts) {
+                Ok((files, dirs)) => {
+                    sync.dir_stamps = dirs;
+                    files
+                }
+                Err(_) => Vec::new(),
+            }
+        } else {
+            let mut files: Vec<PathBuf> = sync.files.keys().cloned().collect();
+            files.sort();
+            files
+        };
+        if dirs_dirty {
+            let current: HashSet<&Path> = files.iter().map(|p| p.as_path()).collect();
+            sync.files.retain(|p, _| current.contains(p.as_path()));
+        }
+        for path in files {
+            let Some(file_lang) = lsp::language_id_for_path(&path) else {
+                continue;
+            };
+            if lsp::server_key_for_language(file_lang) != target_key {
+                continue;
+            }
+            let stamp = file_stamp(&path);
+            if stamp == (0, 0) && !path.exists() {
+                sync.files.remove(&path);
+                continue;
+            }
+            if sync.files.get(&path) == Some(&stamp) {
+                continue;
+            }
+            if let Ok(file_text) = fs::read_to_string(&path) {
+                let _ = client.sync_document(&path, file_lang, &file_text).await;
+                sync.files.insert(path, stamp);
+            }
+        }
+        let _ = client.sync_document(abs, lang, &text).await;
+    }
+    let raw = client
+        .references(
+            abs,
+            lang,
+            &text,
+            target.selection.start_line,
+            target.selection.start_char,
+        )
+        .await?;
+    Ok(normalize_locations(&raw))
+}
+
+async fn native_reference_locations(
+    state: &Arc<ProjectState>,
+    identifier: &str,
+) -> Result<Vec<(PathBuf, LspRange)>> {
+    ensure_supported_language_servers(&state.project)?;
+    let fams = active_families(&state.project);
+    let exts = extensions_for_families(&fams);
+    let mut guard = state.refs_index.lock().await;
+    let index = guard.get_or_insert_with(refs::RefIndex::new);
+    index
+        .refresh(&state.project.root, state.project.ignored(), &exts)
+        .await?;
+    Ok(index.locations(identifier))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefSymbolSource {
+    Lsp,
+    Native,
+}
+
+async fn format_reference_locations(
+    st: &Arc<ProjectState>,
+    target_abs: &Path,
+    locations: Vec<(PathBuf, LspRange)>,
+    include_kinds: &[u32],
+    exclude_kinds: &[u32],
+    max_answer_chars: i64,
+    symbol_source: RefSymbolSource,
+) -> Result<String> {
+    let p = &st.project;
+    let canon_root = fs::canonicalize(&p.root).unwrap_or_else(|_| p.root.clone());
+    let ignore_matcher = fsutil::IgnoreMatcher::new(p.ignored());
+    let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut lines_cache: HashMap<PathBuf, Arc<Vec<String>>> = HashMap::new();
+    let mut symbol_cache: HashMap<PathBuf, Arc<Vec<SymbolNode>>> = HashMap::new();
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
+    let mut per_file_counts: Vec<(String, usize)> = Vec::new();
+
+    for (loc_path, loc_range) in locations {
+        let canon = if symbol_source == RefSymbolSource::Native && loc_path.starts_with(&p.root) {
+            Some(loc_path.clone())
+        } else if let Some(cached) = canon_cache.get(&loc_path) {
+            cached.clone()
+        } else {
+            let v = fs::canonicalize(&loc_path)
+                .ok()
+                .filter(|p| p.starts_with(&canon_root));
+            canon_cache.insert(loc_path.clone(), v.clone());
+            v
+        };
+        let Some(loc_path) = canon else {
+            continue;
+        };
+        let Ok(rel_path) = loc_path.strip_prefix(&p.root) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if ignore_matcher.is_ignored(&rel) {
+            continue;
+        }
+        if !seen.insert((rel.clone(), loc_range.start_line, loc_range.start_char)) {
+            continue;
+        }
+        let nodes = if let Some(n) = symbol_cache.get(&loc_path) {
+            n.clone()
+        } else {
+            let n = match symbol_source {
+                RefSymbolSource::Lsp => st
+                    .document_symbols_file(&loc_path)
+                    .await
+                    .unwrap_or_default(),
+                RefSymbolSource::Native => {
+                    st.cached_symbols(&loc_path, true).await.unwrap_or_default()
+                }
+            };
+            symbol_cache.insert(loc_path.clone(), n.clone());
+            n
+        };
+        let lines = if let Some(lines) = lines_cache.get(&loc_path) {
+            lines.clone()
+        } else {
+            let lines = st.display_lines_file(&loc_path).await;
+            lines_cache.insert(loc_path.clone(), lines.clone());
+            lines
+        };
+        let line_text = lines
+            .get(loc_range.start_line as usize)
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let owner = symbols::deepest_containing(&nodes, loc_range.start_line, loc_range.start_char);
+        let (owner_name_path, owner_kind, owner_range, is_file_fallback) = match &owner {
+            Some(f) => (f.name_path.clone(), f.node.kind, f.node.range, false),
+            None => {
+                if is_import_line(line_text) {
+                    continue;
+                }
+                let last_line = lines.len().saturating_sub(1) as u32;
+                let stem = loc_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rel.clone());
+                (
+                    stem,
+                    1u32,
+                    LspRange {
+                        start_line: 0,
+                        start_char: 0,
+                        end_line: last_line,
+                        end_char: 0,
+                    },
+                    true,
+                )
+            }
+        };
+        if !include_kinds_ok(owner_kind, include_kinds, exclude_kinds) {
+            continue;
+        }
+        if let Some(f) = &owner
+            && loc_path == target_abs
+            && f.node.selection.start_line == loc_range.start_line
+            && f.node.selection.start_char == loc_range.start_char
+        {
+            // self reference (declaration) - skip
+            continue;
+        }
+        if is_file_fallback
+            && (line_text.starts_with("import ")
+                || line_text.starts_with("from ")
+                || line_text.starts_with("use ")
+                || line_text.starts_with("#include")
+                || line_text.starts_with("require("))
+        {
+            continue;
+        }
+        let content = format_reference_context(&lines, loc_range.start_line as usize);
+        let dict = json!({
+            "name_path": owner_name_path,
+            "kind": symbols::symbol_kind_name(owner_kind),
+            "relative_path": rel,
+            "body_location": {"start_line": owner_range.start_line, "end_line": owner_range.end_line},
+            "content_around_reference": content,
+            "reference_line": loc_range.start_line
+        });
+        items.push(dict);
+        if let Some(entry) = per_file_counts.iter_mut().find(|(f, _)| f == &rel) {
+            entry.1 += 1;
+        } else {
+            per_file_counts.push((rel.clone(), 1));
+        }
+    }
+    let grouped =
+        symbols::group_symbol_dicts(items.clone(), &["relative_path", "kind"], &["kind"], true);
+    let full = grouped.to_string();
+    let limit = max_chars(max_answer_chars);
+    if full.chars().count() <= limit {
+        return Ok(full);
+    }
+    let summaries: Vec<Value> = items
+        .iter()
+        .map(|it| {
+            json!({
+                "name_path": it.get("name_path"),
+                "kind": it.get("kind"),
+                "relative_path": it.get("relative_path"),
+                "reference_line": it.get("reference_line")
+            })
+        })
+        .collect();
+    let grouped_summary =
+        symbols::group_symbol_dicts(summaries, &["relative_path", "kind"], &["kind"], true);
+    let candidate = format!("References without surrounding lines:\n{}", grouped_summary);
+    if candidate.chars().count() <= limit {
+        return Ok(candidate);
+    }
+    let mut counts = Map::new();
+    for (f, c) in &per_file_counts {
+        counts.insert(f.clone(), json!(c));
+    }
+    let candidate = format!("Reference counts per file:\n{}", Value::Object(counts));
+    if candidate.chars().count() <= limit {
+        return Ok(candidate);
+    }
+    Ok(format!("Found {} references.", items.len()))
 }
 
 fn target_from_found(f: &FoundSymbol) -> SymbolTarget {
@@ -1764,159 +2214,61 @@ impl Engine {
         if abs.is_dir() {
             bail!("relative_path must point to a file containing the symbol: {relative_path}");
         }
-        let target = resolve_unique_symbol(&st, &abs, name_path, &p.rel(&abs)).await?;
-        let text = fs::read_to_string(&abs)?;
-        let lang = lsp::language_id_for_path(&abs)
-            .ok_or_else(|| anyhow!("Unsupported file type: {relative_path}"))?;
-        let client = st.lsp.client_for_path(&abs).await?;
-        let raw = client
-            .references(
-                &abs,
-                lang,
-                &text,
-                target.selection.start_line,
-                target.selection.start_char,
-            )
-            .await?;
-        let locations = normalize_locations(&raw);
-        let ignore_matcher = fsutil::IgnoreMatcher::new(p.ignored());
-        let mut text_cache: HashMap<PathBuf, String> = HashMap::new();
-        let mut symbol_cache: HashMap<PathBuf, Arc<Vec<SymbolNode>>> = HashMap::new();
-        let mut items: Vec<Value> = Vec::new();
-        let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
-        let mut per_file_counts: Vec<(String, usize)> = Vec::new();
-
-        for (loc_path, loc_range) in locations {
-            let Some(loc_path) = canonical_within_root(&p.root, &loc_path) else {
-                continue;
-            };
-            let Ok(rel_path) = loc_path.strip_prefix(&p.root) else {
-                continue;
-            };
-            let rel = rel_path.to_string_lossy().replace('\\', "/");
-            if ignore_matcher.is_ignored(&rel) {
-                continue;
+        let backend = refs::backend_from_env()?;
+        let target = match backend {
+            refs::RefsBackend::Native => {
+                resolve_native_symbol(&st, &abs, name_path, &p.rel(&abs)).await?
             }
-            if !seen.insert((rel.clone(), loc_range.start_line, loc_range.start_char)) {
-                continue;
+            refs::RefsBackend::Lsp => {
+                resolve_unique_symbol(&st, &abs, name_path, &p.rel(&abs)).await?
             }
-            let src_text = if let Some(t) = text_cache.get(&loc_path) {
-                t.clone()
-            } else {
-                let t = fs::read_to_string(&loc_path).unwrap_or_default();
-                text_cache.insert(loc_path.clone(), t.clone());
-                t
-            };
-            let nodes = if let Some(n) = symbol_cache.get(&loc_path) {
-                n.clone()
-            } else {
-                let n = st
-                    .document_symbols_file(&loc_path)
-                    .await
-                    .unwrap_or_default();
-                symbol_cache.insert(loc_path.clone(), n.clone());
-                n
-            };
-            let lines = edits::split_display_lines(&src_text);
-            let line_text = lines
-                .get(loc_range.start_line as usize)
-                .map(|s| s.trim())
-                .unwrap_or("");
-            let owner =
-                symbols::deepest_containing(&nodes, loc_range.start_line, loc_range.start_char);
-            let (owner_name_path, owner_kind, owner_range, is_file_fallback) = match &owner {
-                Some(f) => (f.name_path.clone(), f.node.kind, f.node.range, false),
-                None => {
-                    if is_import_line(line_text) {
-                        continue;
+            refs::RefsBackend::Auto => {
+                match resolve_native_symbol(&st, &abs, name_path, &p.rel(&abs)).await {
+                    Ok(t) => t,
+                    Err(e) => match resolve_unique_symbol(&st, &abs, name_path, &p.rel(&abs)).await
+                    {
+                        Ok(t) => t,
+                        Err(_) => return Err(e),
+                    },
+                }
+            }
+        };
+        let (locations, symbol_source) = match backend {
+            refs::RefsBackend::Native => (
+                native_reference_locations(&st, &target.name).await?,
+                RefSymbolSource::Native,
+            ),
+            refs::RefsBackend::Lsp => (
+                lsp_reference_locations(&st, &abs, relative_path, &target).await?,
+                RefSymbolSource::Lsp,
+            ),
+            refs::RefsBackend::Auto => {
+                if symbol_name_is_ambiguous(&st, &target.name, target.kind).await {
+                    match lsp_reference_locations(&st, &abs, relative_path, &target).await {
+                        Ok(locs) => (locs, RefSymbolSource::Lsp),
+                        Err(_) => (
+                            native_reference_locations(&st, &target.name).await?,
+                            RefSymbolSource::Native,
+                        ),
                     }
-                    let last_line = lines.len().saturating_sub(1) as u32;
-                    let stem = loc_path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| rel.clone());
+                } else {
                     (
-                        stem,
-                        1u32,
-                        LspRange {
-                            start_line: 0,
-                            start_char: 0,
-                            end_line: last_line,
-                            end_char: 0,
-                        },
-                        true,
+                        native_reference_locations(&st, &target.name).await?,
+                        RefSymbolSource::Native,
                     )
                 }
-            };
-            if !include_kinds_ok(owner_kind, include_kinds, exclude_kinds) {
-                continue;
             }
-            if let Some(f) = &owner
-                && loc_path == abs
-                && f.node.selection.start_line == loc_range.start_line
-                && f.node.selection.start_char == loc_range.start_char
-            {
-                // self reference (declaration) - skip
-                continue;
-            }
-            if is_file_fallback
-                && (line_text.starts_with("import ")
-                    || line_text.starts_with("from ")
-                    || line_text.starts_with("use ")
-                    || line_text.starts_with("#include")
-                    || line_text.starts_with("require("))
-            {
-                continue;
-            }
-            let content = format_reference_context(&lines, loc_range.start_line as usize);
-            let dict = json!({
-                "name_path": owner_name_path,
-                "kind": symbols::symbol_kind_name(owner_kind),
-                "relative_path": rel,
-                "body_location": {"start_line": owner_range.start_line, "end_line": owner_range.end_line},
-                "content_around_reference": content,
-                "reference_line": loc_range.start_line
-            });
-            items.push(dict);
-            if let Some(entry) = per_file_counts.iter_mut().find(|(f, _)| f == &rel) {
-                entry.1 += 1;
-            } else {
-                per_file_counts.push((rel.clone(), 1));
-            }
-        }
-        let grouped =
-            symbols::group_symbol_dicts(items.clone(), &["relative_path", "kind"], &["kind"], true);
-        let full = grouped.to_string();
-        let limit = max_chars(max_answer_chars);
-        if full.chars().count() <= limit {
-            return Ok(full);
-        }
-        let summaries: Vec<Value> = items
-            .iter()
-            .map(|it| {
-                json!({
-                    "name_path": it.get("name_path"),
-                    "kind": it.get("kind"),
-                    "relative_path": it.get("relative_path"),
-                    "reference_line": it.get("reference_line")
-                })
-            })
-            .collect();
-        let grouped_summary =
-            symbols::group_symbol_dicts(summaries, &["relative_path", "kind"], &["kind"], true);
-        let candidate = format!("References without surrounding lines:\n{}", grouped_summary);
-        if candidate.chars().count() <= limit {
-            return Ok(candidate);
-        }
-        let mut counts = Map::new();
-        for (f, c) in &per_file_counts {
-            counts.insert(f.clone(), json!(c));
-        }
-        let candidate = format!("Reference counts per file:\n{}", Value::Object(counts));
-        if candidate.chars().count() <= limit {
-            return Ok(candidate);
-        }
-        Ok(format!("Found {} references.", items.len()))
+        };
+        format_reference_locations(
+            &st,
+            &abs,
+            locations,
+            include_kinds,
+            exclude_kinds,
+            max_answer_chars,
+            symbol_source,
+        )
+        .await
     }
 
     pub async fn find_implementations(

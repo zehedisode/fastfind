@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-label="glyph ve Serena referans arama hızı karşılaştırması">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b17"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="good" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="bad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#f43f5e"/>
+    </linearGradient>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#ffffff" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+    <filter id="shine" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="430" rx="22" fill="url(#bg)"/>
+  <rect width="1200" height="430" rx="22" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1198" height="428" rx="21" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
+
+  <g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif">
+    <text x="56" y="66" font-size="28" font-weight="700" fill="#f8fafc">Referans arama hızı</text>
+    <text x="56" y="94" font-size="15" fill="#94a3b8">271 TypeScript dosyası · aynı sembol · aynı makine</text>
+    <text x="1144" y="66" text-anchor="end" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" fill="#64748b">find_referencing_symbols</text>
+  </g>
+
+  <g transform="translate(56 128)">
+    <rect x="0" y="0" width="520" height="196" rx="18" fill="#0a1428" stroke="#0ea5e9" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="0" y="0" width="520" height="196" rx="18" fill="none" stroke="url(#good)" stroke-opacity="0.35" filter="url(#shine)"/>
+    <circle cx="38" cy="38" r="8" fill="#22d3ee"/>
+    <text x="58" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="650" fill="#e0f2fe">glyph</text>
+    <text x="492" y="44" text-anchor="end" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#7dd3fc">yerel indeks + karar motoru</text>
+
+    <text x="34" y="112" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="46" font-weight="750" fill="url(#good)">1,2 ms</text>
+    <text x="264" y="96" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#94a3b8">sıcak medyan</text>
+    <text x="264" y="122" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16" fill="#e2e8f0">p95 1,5 ms</text>
+    <text x="264" y="148" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="14" fill="#86efac">ilk çağrı 13 ms</text>
+
+    <rect x="34" y="164" width="452" height="8" rx="4" fill="#172554"/>
+    <rect x="34" y="164" width="34" height="8" rx="4" fill="url(#good)"/>
+  </g>
+
+  <g transform="translate(624 128)">
+    <rect x="0" y="0" width="520" height="196" rx="18" fill="#0f1322" stroke="#334155"/>
+    <circle cx="38" cy="38" r="8" fill="#f59e0b"/>
+    <text x="58" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="650" fill="#f1f5f9">Serena</text>
+    <text x="492" y="44" text-anchor="end" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#94a3b8">karşılaştırma tabanı</text>
+
+    <text x="34" y="112" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="46" font-weight="750" fill="#fda4af">224 ms</text>
+    <text x="290" y="96" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#94a3b8">sıcak medyan</text>
+    <text x="290" y="122" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="16" fill="#e2e8f0">p95 339 ms</text>
+    <text x="290" y="148" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="14" fill="#fda4af">ilk çağrı 16,5 sn</text>
+
+    <rect x="34" y="164" width="452" height="8" rx="4" fill="#3b1d2a"/>
+    <rect x="34" y="164" width="452" height="8" rx="4" fill="url(#bad)"/>
+  </g>
+
+  <g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif">
+    <rect x="56" y="354" width="1088" height="44" rx="14" fill="#0b1224" stroke="#1e293b"/>
+    <text x="80" y="382" font-size="15" fill="#e2e8f0">
+      <tspan fill="#7dd3fc" font-weight="700">~187× daha hızlı</tspan> sıcak çağrıda
+      <tspan fill="#475569">  ·  </tspan>
+      <tspan fill="#86efac" font-weight="700">~1265× daha hızlı</tspan> ilk çağrıda
+      <tspan fill="#475569">  ·  </tspan>
+      <tspan fill="#94a3b8">çakışmalı sembolde LSP ile kesin sonuç</tspan>
+    </text>
+  </g>
+</svg>

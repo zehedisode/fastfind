@@ -367,23 +367,69 @@ pub fn deepest_containing<'a>(
     line: u32,
     character: u32,
 ) -> Option<FoundSymbol<'a>> {
-    let all = all_symbols(roots);
-    let mut best: Option<(u64, FoundSymbol<'a>)> = None;
-    for f in all {
-        let r = f.node.range;
-        let after_start = !pos_gt(r.start_line, r.start_char, line, character);
-        let before_end = !pos_gt(line, character, r.end_line, r.end_char);
-        if !(after_start && before_end) {
-            continue;
-        }
-        let span = (r.end_line.saturating_sub(r.start_line) as u64) * 1_000_000
-            + r.end_char.saturating_sub(r.start_char) as u64;
-        match &best {
-            Some((best_span, _)) if *best_span <= span => {}
-            _ => best = Some((span, f)),
+    struct Best<'a> {
+        span: u64,
+        node: &'a SymbolNode,
+        path: Vec<(&'a [SymbolNode], usize)>,
+    }
+
+    fn walk<'a>(
+        nodes: &'a [SymbolNode],
+        prefix: &mut Vec<(&'a [SymbolNode], usize)>,
+        line: u32,
+        character: u32,
+        best: &mut Option<Best<'a>>,
+    ) {
+        for (idx, node) in nodes.iter().enumerate() {
+            prefix.push((nodes, idx));
+            let r = node.range;
+            let after_start = !pos_gt(r.start_line, r.start_char, line, character);
+            let before_end = !pos_gt(line, character, r.end_line, r.end_char);
+            if after_start && before_end {
+                let span = (r.end_line.saturating_sub(r.start_line) as u64) * 1_000_000
+                    + r.end_char.saturating_sub(r.start_char) as u64;
+                let better = match best {
+                    Some(b) => span < b.span,
+                    None => true,
+                };
+                if better {
+                    *best = Some(Best {
+                        span,
+                        node,
+                        path: prefix.clone(),
+                    });
+                }
+            }
+            if !node.children.is_empty() {
+                walk(&node.children, prefix, line, character, best);
+            }
+            prefix.pop();
         }
     }
-    best.map(|(_, f)| f)
+
+    let mut best: Option<Best<'a>> = None;
+    let mut prefix = Vec::new();
+    walk(roots, &mut prefix, line, character, &mut best);
+    best.map(|b| {
+        let mut components: Vec<(String, Option<usize>)> = Vec::with_capacity(b.path.len());
+        for (nodes, idx) in b.path {
+            let name = &nodes[idx].name;
+            let total = nodes.iter().filter(|n| n.name == *name).count();
+            let seen = nodes[..idx].iter().filter(|n| n.name == *name).count();
+            let overload_idx = if total > 1 { Some(seen) } else { None };
+            components.push((name.clone(), overload_idx));
+        }
+        let name_path = components
+            .iter()
+            .map(|(n, i)| format_component(n, *i))
+            .collect::<Vec<_>>()
+            .join("/");
+        FoundSymbol {
+            node: b.node,
+            name_path,
+            components,
+        }
+    })
 }
 
 pub fn group_symbol_dicts(

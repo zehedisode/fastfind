@@ -152,6 +152,50 @@ fn env_override(env_names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn typescript_static_candidates() -> Vec<PathBuf> {
+    let rel = "language_servers/static/TypeScriptLanguageServer/ts-lsp/node_modules/.bin/typescript-language-server";
+    let mut homes: Vec<PathBuf> = Vec::new();
+    for key in ["SERENA_HOME", "GLYPH_HOME"] {
+        if let Ok(h) = std::env::var(key) {
+            let t = h.trim();
+            if !t.is_empty() {
+                let p = PathBuf::from(t);
+                if !homes.contains(&p) {
+                    homes.push(p);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let t = home.trim();
+        if !t.is_empty() {
+            let p = PathBuf::from(t).join(".serena");
+            if !homes.contains(&p) {
+                homes.push(p);
+            }
+        }
+    }
+    homes.into_iter().map(|h| h.join(rel)).collect()
+}
+
+fn resolve_typescript_server(env_key: &str) -> Option<PathBuf> {
+    if let Ok(v) = std::env::var(env_key) {
+        let t = v.trim();
+        if !t.is_empty() {
+            let p = PathBuf::from(t);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(p) = which("typescript-language-server") {
+        return Some(p);
+    }
+    typescript_static_candidates()
+        .into_iter()
+        .find(|p| is_executable_file(p))
+}
+
 fn rustup_which_rust_analyzer() -> Option<PathBuf> {
     let out = std::process::Command::new("rustup")
         .args(["which", "rust-analyzer"])
@@ -242,11 +286,9 @@ pub fn resolve_server(server_key: &str) -> Result<ServerConfig> {
             Ok(make(binary, vec![], "rust"))
         }
         "typescript" => {
-            let binary = env_override(&[&env_key])
-                .or_else(|| which("typescript-language-server"))
-                .with_context(|| {
-                    "typescript-language-server not found; install with: npm install -g typescript typescript-language-server"
-                })?;
+            let binary = resolve_typescript_server(&env_key).with_context(|| {
+                "typescript-language-server not found; install with: npm install -g typescript typescript-language-server"
+            })?;
             Ok(make(binary, vec!["--stdio"], "typescript"))
         }
         k if k == "python" || k.starts_with("python_") => {
@@ -999,6 +1041,10 @@ impl LspClient {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid.load(Ordering::Relaxed)
     }
 
     pub fn last_used_ms(&self) -> u64 {
