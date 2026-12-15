@@ -43,6 +43,23 @@ const ALL_SERVERS: &[&str] = &["rust", "typescript", "python", "go", "cpp", "rub
 const DEFAULT_MAX_ANSWER_CHARS: usize = 150_000;
 const SYMBOL_CACHE_VERSION: u64 = 1;
 const MAX_SYMBOL_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Geçici serde_json/önbellek ayrıştırmalarından kalan boş yığın
+/// sayfalarını işletim sistemine geri verir (glibc); RSS'in şişkin
+/// kalmasını önler.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: malloc_trim(0) yalnızca serbest kalan yığın sayfalarını iade eder.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap() {}
 const SHELL_OUTPUT_BYTE_LIMIT: usize = 1024 * 1024;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -416,6 +433,7 @@ impl ProjectState {
         if write_persisted_symbols(&self.project.root, &snapshot).is_err() {
             self.dirty.store(true, Ordering::Release);
         }
+        trim_heap();
     }
 
     async fn release_in_flight(&self, abs: &Path, gate: &Arc<Mutex<()>>) {
@@ -1107,6 +1125,7 @@ impl Engine {
             project.config.language_servers.clone(),
         ));
         let state = Arc::new(ProjectState::new(project, lsp));
+        trim_heap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1138,6 +1157,20 @@ impl Engine {
     /// MCP initialize sonrası çağrılır: dil sunucusunu arka planda ısıtır.
     pub async fn warm_up(&self) {
         spawn_language_warmup(self.current().await);
+    }
+
+    /// Dil sunucusu `idle` süresince istek almadıysa kapatıp belleği boşaltır.
+    /// Devam eden araç çağrıları bitene kadar bekler; arka plan önbelleği
+    /// diskte kalır, ortak sembol sorguları dil sunucusu olmadan çalışır.
+    pub async fn shutdown_idle_language_servers(&self, idle: Duration) -> bool {
+        let _guard = self.mutation_lock.write().await;
+        let st = self.current().await;
+        let closed = st.lsp.shutdown_idle(idle).await;
+        if closed {
+            st.persist_if_dirty().await;
+        }
+        trim_heap();
+        closed
     }
 
     pub async fn shutdown(&self) {

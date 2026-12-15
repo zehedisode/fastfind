@@ -19,9 +19,11 @@ use crate::engine::Engine;
 use crate::mcp;
 
 const DEFAULT_IDLE_SECS: u64 = 900;
+const DEFAULT_LSP_IDLE_SECS: u64 = 10;
 const DAEMON_ENV_KEYS: &[&str] = &[
     "GLYPH_HOME",
     "SERENA_HOME",
+    "GLYPH_LSP_IDLE_SECS",
     "GLYPH_CACHE_DIR",
     "GLYPH_NO_WARMUP",
     "GLYPH_RUST_BIN",
@@ -240,36 +242,55 @@ async fn run_daemon(root: &Path, socket: &Path) -> Result<()> {
         .unwrap_or(DEFAULT_IDLE_SECS);
     let idle = Duration::from_secs(idle_secs);
     let tick = idle.min(Duration::from_secs(10));
+    // 0 => dil sunucusu boşta kapatma kapalı.
+    let lsp_idle_secs = std::env::var("GLYPH_LSP_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LSP_IDLE_SECS);
     let active = Arc::new(AtomicUsize::new(0));
     let mut idle_since: Option<Instant> = None;
+    let mut daemon_tick = tokio::time::interval(tick);
+    daemon_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lsp_tick = tokio::time::interval(Duration::from_secs(1));
+    lsp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        match tokio::time::timeout(tick, listener.accept()).await {
-            Ok(Ok((stream, _addr))) => {
-                idle_since = None;
-                spawn_connection(stream, &engine, &active);
-            }
-            Ok(Err(_)) => {
-                // Geçici accept hatası daemon'u düşürmesin.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(_) => {
-                if active.load(Ordering::SeqCst) != 0 {
-                    idle_since = None;
-                    continue;
-                }
-                let since = *idle_since.get_or_insert_with(Instant::now);
-                if since.elapsed() < idle {
-                    continue;
-                }
-                // Boşta çıkış anında bekleyen bir bağlantı olabilir; kısa bir
-                // kabul penceresi tanı.
-                match tokio::time::timeout(Duration::from_millis(100), listener.accept()).await {
-                    Ok(Ok((stream, _addr))) => {
+        tokio::select! {
+            res = listener.accept() => {
+                match res {
+                    Ok((stream, _addr)) => {
                         idle_since = None;
                         spawn_connection(stream, &engine, &active);
                     }
-                    _ => break,
+                    Err(_) => {
+                        // Geçici accept hatası daemon'u düşürmesin.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            _ = lsp_tick.tick() => {
+                if lsp_idle_secs > 0 {
+                    engine
+                        .shutdown_idle_language_servers(Duration::from_secs(lsp_idle_secs))
+                        .await;
+                }
+            }
+            _ = daemon_tick.tick() => {
+                if active.load(Ordering::SeqCst) != 0 {
+                    idle_since = None;
+                } else {
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= idle {
+                        // Boşta çıkış anında bekleyen bir bağlantı olabilir; kısa bir
+                        // kabul penceresi tanı.
+                        match tokio::time::timeout(Duration::from_millis(100), listener.accept()).await {
+                            Ok(Ok((stream, _addr))) => {
+                                idle_since = None;
+                                spawn_connection(stream, &engine, &active);
+                            }
+                            _ => break,
+                        }
+                    }
                 }
             }
         }

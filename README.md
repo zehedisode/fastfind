@@ -104,7 +104,7 @@ flowchart LR
 - **Proxy + daemon:** İlk MCP oturumu proje başına arka planda tek bir daemon başlatır; sonraki oturumlar aynı sıcak daemon'a bağlanır. `GLYPH_NO_DAEMON=1` ile eski her-süreç-kendi-sunucusu moduna dönülür.
 - **Daemon güvenliği:** Soket `$XDG_RUNTIME_DIR/glyph/` (yoksa `/tmp/glyph-<uid>/`) altında yalnız kullanıcıya ait 0700 dizinde ve 0600 soketle tutulur. Son istemci ayrıldıktan sonra varsayılan 900 saniye boşta kalınca kapanır.
 - **Hafıza:** Semboller `GLYPH_CACHE_DIR` (yoksa `$XDG_CACHE_HOME/glyph` veya `~/.cache/glyph`) altında proje başına saklanır. Dizin 0700, dosyalar 0600 izinlidir; symlink kaçışları reddedilir; 32 MiB üstü hafızalar yazılmaz.
-- **Arka plan ısıtma:** MCP `initialize` sonrası proje türüne uygun dil sunucusu başlatılır; hazır olunca 400 dosyaya kadar projelerde semboller önceden çekilir.
+- **Arka plan ısıtma:** MCP `initialize` sonrası proje türüne uygun dil sunucusu başlatılır; hazır olunca 400 dosyaya kadar projelerde semboller önceden çekilir. Dil sunucusu 10 saniye istek almadıysa kapatılıp belleği boşaltılır (`GLYPH_LSP_IDLE_SECS`); sembol önbelleği diskte kaldığı için ortak aramalar dil sunucusu olmadan hızlı çalışmaya devam eder, yalnızca referans/tanılama gibi işlemler sunucuyu gerektiğinde yeniden başlatır.
 
 Paylaşılan daemon'da `activate_project` birden çok oturumu etkilememesi için kapalıdır; proje değiştirmek için hedef projeyle doğrudan başlatın veya `GLYPH_NO_DAEMON=1` kullanın. Proje ayarları (`.serena/project.yml` vb.) veya ilgili ortam değişkenleri değişince yeni oturumlar otomatik yeni daemon başlatır. Kalıcı daemon yalnız Unix/Linux/macOS'ta çalışır; Windows'ta doğrudan yerel mod kullanılır.
 
@@ -126,6 +126,7 @@ Proje bellekleri `.serena/memories/` altında `.md` dosyaları olarak tutulur; i
 | `GLYPH_NO_WARMUP=1` | Arka plan dil sunucusu başlatma ve ön yüklemeyi kapatır |
 | `GLYPH_NO_DAEMON=1` | Paylaşılan daemon yerine her süreç kendi sunucusunu kullanır |
 | `GLYPH_DAEMON_IDLE_SECS` | Daemon'un boşta kapanma süresi (varsayılan 900) |
+| `GLYPH_LSP_IDLE_SECS` | Dil sunucusunun boşta kapatılma süresi (varsayılan 10; `0` kapatır) |
 | `GLYPH_LOG=1` | Dil sunucusu stderr ve protokol günlüklerini açar |
 | `GLYPH_HOME` | `.serena`/global bellek kökü (varsayılan `~/.serena`; `SERENA_HOME` da kabul edilir) |
 

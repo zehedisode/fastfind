@@ -62,7 +62,11 @@ async fn handle_request(
                 "instructions": instructions
             });
             send(&writer, &response(id, result)).await;
-            engine.warm_up().await;
+            // Paylaşılan daemon zaten açılışta ısıtıldı; her yeni oturumun
+            // initialize'ı boşta kapatılmış dil sunucusunu yeniden uyandırmasın.
+            if !engine.is_shared() {
+                engine.warm_up().await;
+            }
         }
         "ping" => {
             send(&writer, &response(id, json!({}))).await;

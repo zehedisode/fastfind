@@ -5,8 +5,8 @@ use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, oneshot, watch};
@@ -589,6 +589,25 @@ pub struct LspClient {
     child: Mutex<Option<Child>>,
     /// Dil sunucusu süreç grubunun lider pid'i; öldürüldüğünde 0'a çekilir.
     pid: AtomicU32,
+    /// Son LSP isteğinin zamanı (ms); boşta dil sunucusunu kapatmak için.
+    last_used_ms: AtomicU64,
+    /// Devam eden istek sayısı; boşta kapatma sırasında yanlışlıkla kesmemek için.
+    in_flight: AtomicUsize,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for LspClient {
@@ -650,6 +669,8 @@ impl LspClient {
             ready_tx: watch::channel(server.key != "rust").0,
             child: Mutex::new(Some(child)),
             pid: AtomicU32::new(pid),
+            last_used_ms: AtomicU64::new(now_ms()),
+            in_flight: AtomicUsize::new(0),
         });
 
         // stderr'i tüket; GLYPH_LOG=1 ise stderr'e aktar.
@@ -934,6 +955,9 @@ impl LspClient {
         if self.closed.load(Ordering::Relaxed) {
             bail!("language server '{}' is no longer running", self.key);
         }
+        self.last_used_ms.store(now_ms(), Ordering::Relaxed);
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let _in_flight_guard = InFlightGuard(&self.in_flight);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -975,6 +999,14 @@ impl LspClient {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    pub fn last_used_ms(&self) -> u64 {
+        self.last_used_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Relaxed) > 0
     }
 
     pub async fn sync_document(&self, path: &Path, language_id: &str, text: &str) -> Result<bool> {
@@ -1438,6 +1470,36 @@ impl LspManager {
             c.shutdown().await;
         }
     }
+
+    /// Uzun süredir istek almamış dil sunucularını kapatıp belleklerini
+    /// boşaltır. Devam eden isteği olan istemcilere dokunmaz.
+    pub async fn shutdown_idle(&self, idle: Duration) -> bool {
+        let idle_ms = idle.as_millis().min(u128::from(u64::MAX)) as u64;
+        let to_close: Vec<Arc<LspClient>> = {
+            let mut clients = self.clients.lock().await;
+            if clients.is_empty() {
+                return false;
+            }
+            let now = now_ms();
+            let keys: Vec<String> = clients
+                .iter()
+                .filter(|(_, c)| {
+                    !c.has_in_flight() && now.saturating_sub(c.last_used_ms()) >= idle_ms
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| clients.remove(&k))
+                .collect()
+        };
+        if to_close.is_empty() {
+            return false;
+        }
+        for c in to_close {
+            c.shutdown().await;
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1579,6 +1641,8 @@ mod tests {
             ready_tx: watch::channel(true).0,
             child: Mutex::new(None),
             pid: AtomicU32::new(pid),
+            last_used_ms: AtomicU64::new(now_ms()),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
