@@ -1,0 +1,686 @@
+use serde_json::{Map, Value, json};
+
+use crate::edits::range_to_bytes;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LspRange {
+    pub start_line: u32,
+    pub start_char: u32,
+    pub end_line: u32,
+    pub end_char: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolNode {
+    pub name: String,
+    pub kind: u32,
+    pub range: LspRange,
+    pub selection: LspRange,
+    pub children: Vec<SymbolNode>,
+    pub detail: Option<String>,
+}
+
+fn parse_pos(v: &Value) -> (u32, u32) {
+    (
+        v.get("line").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        v.get("character").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+    )
+}
+
+fn parse_range(v: &Value) -> LspRange {
+    let (sl, sc) = v.get("start").map(parse_pos).unwrap_or((0, 0));
+    let (el, ec) = v.get("end").map(parse_pos).unwrap_or((sl, sc));
+    LspRange {
+        start_line: sl,
+        start_char: sc,
+        end_line: el,
+        end_char: ec,
+    }
+}
+
+impl SymbolNode {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let name = v.get("name")?.as_str()?.to_string();
+        let kind = v.get("kind").and_then(|k| k.as_u64()).unwrap_or(0) as u32;
+        let (range, selection) = if let Some(r) = v.get("range") {
+            let range = parse_range(r);
+            let selection = v.get("selectionRange").map(parse_range).unwrap_or(range);
+            (range, selection)
+        } else {
+            let loc = v.get("location")?;
+            let r = loc.get("range").map(parse_range).unwrap_or_default();
+            (r, r)
+        };
+        let children = v
+            .get("children")
+            .and_then(|c| c.as_array())
+            .map(|arr| arr.iter().filter_map(SymbolNode::from_value).collect())
+            .unwrap_or_default();
+        let detail = v
+            .get("detail")
+            .and_then(|d| d.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        Some(SymbolNode {
+            name,
+            kind,
+            range,
+            selection,
+            children,
+            detail,
+        })
+    }
+}
+
+pub fn parse_document_symbols(value: &Value) -> Vec<SymbolNode> {
+    let Some(arr) = value.as_array() else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(SymbolNode::from_value).collect()
+}
+
+pub fn symbol_kind_name(kind: u32) -> &'static str {
+    match kind {
+        1 => "File",
+        2 => "Module",
+        3 => "Namespace",
+        4 => "Package",
+        5 => "Class",
+        6 => "Method",
+        7 => "Property",
+        8 => "Field",
+        9 => "Constructor",
+        10 => "Enum",
+        11 => "Interface",
+        12 => "Function",
+        13 => "Variable",
+        14 => "Constant",
+        15 => "String",
+        16 => "Number",
+        17 => "Boolean",
+        18 => "Array",
+        19 => "Object",
+        20 => "Key",
+        21 => "Null",
+        22 => "EnumMember",
+        23 => "Struct",
+        24 => "Event",
+        25 => "Operator",
+        26 => "TypeParameter",
+        _ => "Unknown",
+    }
+}
+
+pub fn is_container(kind: u32) -> bool {
+    matches!(kind, 1 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 19 | 23)
+}
+
+pub fn is_low_level(kind: u32) -> bool {
+    !is_container(kind)
+}
+
+#[derive(Debug, Clone)]
+pub struct FoundSymbol<'a> {
+    pub node: &'a SymbolNode,
+    pub name_path: String,
+    pub components: Vec<(String, Option<usize>)>,
+}
+
+struct PatternComponent {
+    name: String,
+    overload_idx: Option<usize>,
+}
+
+fn parse_pattern_component(s: &str) -> PatternComponent {
+    if s.ends_with(']')
+        && let Some(open) = s.rfind('[')
+    {
+        let idx_part = &s[open + 1..s.len() - 1];
+        if !idx_part.is_empty()
+            && idx_part.chars().all(|c| c.is_ascii_digit())
+            && let Ok(idx) = idx_part.parse::<usize>()
+        {
+            return PatternComponent {
+                name: s[..open].to_string(),
+                overload_idx: Some(idx),
+            };
+        }
+    }
+    PatternComponent {
+        name: s.to_string(),
+        overload_idx: None,
+    }
+}
+
+pub struct NamePathMatcher {
+    absolute: bool,
+    components: Vec<PatternComponent>,
+    substring_matching: bool,
+}
+
+fn symbol_name_matches(symbol_name: &str, pattern: &str, substring: bool) -> bool {
+    let matches_one = |name: &str| {
+        if substring {
+            name.contains(pattern)
+        } else {
+            name == pattern
+        }
+    };
+    if matches_one(symbol_name) {
+        return true;
+    }
+    // rust-analyzer impl kapsayıcılarını "impl Score" / "impl Trait for Type"
+    // biçiminde adlandırır; kullanıcıların beklediği "Score/..." veya
+    // "Type/..." yollarını da kabul et (görünen ad değişmez).
+    if let Some(target) = rust_impl_target(symbol_name)
+        && matches_one(&target)
+    {
+        return true;
+    }
+    false
+}
+
+fn rust_impl_target(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("impl")?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('<')) {
+        return None;
+    }
+    let mut rest = rest.trim_start();
+    if rest.starts_with('<') {
+        let mut depth = 0i32;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        rest = rest[idx + 1..].trim();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(pos) = rest.rfind(" for ") {
+        rest = rest[pos + 5..].trim();
+    }
+    let target = rest
+        .split('<')
+        .next()
+        .unwrap_or(rest)
+        .trim()
+        .rsplit("::")
+        .next()
+        .unwrap_or(rest)
+        .trim();
+    (!target.is_empty()).then(|| target.to_string())
+}
+
+impl NamePathMatcher {
+    pub fn new(pattern: &str, substring_matching: bool) -> Self {
+        let absolute = pattern.starts_with('/');
+        let stripped = pattern.trim_start_matches('/').trim_end_matches('/');
+        let components = stripped.split('/').map(parse_pattern_component).collect();
+        Self {
+            absolute,
+            components,
+            substring_matching,
+        }
+    }
+
+    pub fn matches(&self, components: &[(String, Option<usize>)]) -> bool {
+        let mut rev = components.iter().rev();
+        for (i, pattern_component) in self.components.iter().rev().enumerate() {
+            let Some((symbol_name, symbol_overload)) = rev.next() else {
+                return false;
+            };
+            let substring = self.substring_matching && i == 0;
+            if !symbol_name_matches(symbol_name, &pattern_component.name, substring) {
+                return false;
+            }
+            if let Some(pat_idx) = pattern_component.overload_idx
+                && Some(pat_idx) != *symbol_overload
+            {
+                return false;
+            }
+        }
+        !(self.absolute && rev.next().is_some())
+    }
+}
+
+fn format_component(name: &str, overload_idx: Option<usize>) -> String {
+    match overload_idx {
+        Some(idx) => format!("{name}[{idx}]"),
+        None => name.to_string(),
+    }
+}
+
+fn traverse_siblings<'a>(
+    nodes: &'a [SymbolNode],
+    prefix: &[(String, Option<usize>)],
+    matcher: &NamePathMatcher,
+    include_kinds: &[u32],
+    exclude_kinds: &[u32],
+    out: &mut Vec<FoundSymbol<'a>>,
+) {
+    let mut totals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for n in nodes {
+        *totals.entry(n.name.as_str()).or_insert(0) += 1;
+    }
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for node in nodes {
+        let total = totals.get(node.name.as_str()).copied().unwrap_or(1);
+        let occurrence = seen.entry(node.name.as_str()).or_insert(0);
+        let overload_idx = if total > 1 { Some(*occurrence) } else { None };
+        *occurrence += 1;
+
+        let mut components = prefix.to_vec();
+        components.push((node.name.clone(), overload_idx));
+        let name_path = components
+            .iter()
+            .map(|(n, i)| format_component(n, *i))
+            .collect::<Vec<_>>()
+            .join("/");
+
+        let kind_ok = (include_kinds.is_empty() || include_kinds.contains(&node.kind))
+            && !exclude_kinds.contains(&node.kind);
+        if kind_ok && matcher.matches(&components) {
+            out.push(FoundSymbol {
+                node,
+                name_path: name_path.clone(),
+                components: components.clone(),
+            });
+        }
+        if !node.children.is_empty() {
+            traverse_siblings(
+                &node.children,
+                &components,
+                matcher,
+                include_kinds,
+                exclude_kinds,
+                out,
+            );
+        }
+    }
+}
+
+pub fn find_matching<'a>(
+    roots: &'a [SymbolNode],
+    pattern: &str,
+    substring_matching: bool,
+    include_kinds: &[u32],
+    exclude_kinds: &[u32],
+) -> Vec<FoundSymbol<'a>> {
+    let matcher = NamePathMatcher::new(pattern, substring_matching);
+    let mut out = Vec::new();
+    traverse_siblings(roots, &[], &matcher, include_kinds, exclude_kinds, &mut out);
+    out
+}
+
+pub fn all_symbols<'a>(roots: &'a [SymbolNode]) -> Vec<FoundSymbol<'a>> {
+    // Match everything: an empty pattern yields no matches in the matcher, so build paths directly.
+    fn walk<'a>(
+        nodes: &'a [SymbolNode],
+        prefix: &[(String, Option<usize>)],
+        out: &mut Vec<FoundSymbol<'a>>,
+    ) {
+        let mut totals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for n in nodes {
+            *totals.entry(n.name.as_str()).or_insert(0) += 1;
+        }
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for node in nodes {
+            let total = totals.get(node.name.as_str()).copied().unwrap_or(1);
+            let occurrence = seen.entry(node.name.as_str()).or_insert(0);
+            let overload_idx = if total > 1 { Some(*occurrence) } else { None };
+            *occurrence += 1;
+            let mut comps = prefix.to_vec();
+            comps.push((node.name.clone(), overload_idx));
+            let name_path = comps
+                .iter()
+                .map(|(n, i)| format_component(n, *i))
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push(FoundSymbol {
+                node,
+                name_path,
+                components: comps.clone(),
+            });
+            if !node.children.is_empty() {
+                walk(&node.children, &comps, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(roots, &[], &mut out);
+    out
+}
+
+fn pos_gt(a_line: u32, a_char: u32, b_line: u32, b_char: u32) -> bool {
+    (a_line, a_char) > (b_line, b_char)
+}
+
+/// Innermost symbol whose full range contains (line, character); ties go to the deeper/later symbol.
+pub fn deepest_containing<'a>(
+    roots: &'a [SymbolNode],
+    line: u32,
+    character: u32,
+) -> Option<FoundSymbol<'a>> {
+    let all = all_symbols(roots);
+    let mut best: Option<(u64, FoundSymbol<'a>)> = None;
+    for f in all {
+        let r = f.node.range;
+        let after_start = !pos_gt(r.start_line, r.start_char, line, character);
+        let before_end = !pos_gt(line, character, r.end_line, r.end_char);
+        if !(after_start && before_end) {
+            continue;
+        }
+        let span = (r.end_line.saturating_sub(r.start_line) as u64) * 1_000_000
+            + r.end_char.saturating_sub(r.start_char) as u64;
+        match &best {
+            Some((best_span, _)) if *best_span <= span => {}
+            _ => best = Some((span, f)),
+        }
+    }
+    best.map(|(_, f)| f)
+}
+
+pub fn group_symbol_dicts(
+    items: Vec<Value>,
+    group_keys: &[&str],
+    child_group_keys: &[&str],
+    collapse_singleton: bool,
+) -> Value {
+    group_by(items, group_keys, child_group_keys, collapse_singleton)
+}
+
+fn group_by(items: Vec<Value>, keys: &[&str], child_keys: &[&str], collapse: bool) -> Value {
+    if let Some((first, rest)) = keys.split_first() {
+        let mut grouped: Vec<(String, Vec<Value>)> = Vec::new();
+        for mut item in items {
+            let key_val = item
+                .as_object_mut()
+                .and_then(|m| m.shift_remove(*first))
+                .unwrap_or_else(|| json!("unknown"));
+            let key_str = match key_val {
+                Value::String(s) => s,
+                other => other.to_string(),
+            };
+            if let Some(entry) = grouped.iter_mut().find(|(k, _)| *k == key_str) {
+                entry.1.push(item);
+            } else {
+                grouped.push((key_str, vec![item]));
+            }
+        }
+        let mut map = Map::new();
+        for (k, group) in grouped {
+            let v = group_by(group, rest, child_keys, collapse);
+            map.insert(k, v);
+        }
+        Value::Object(map)
+    } else {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let val = match item {
+                Value::Object(mut obj) => {
+                    if let Some(children_val) = obj.shift_remove("children") {
+                        let children = if let Some(arr) = children_val.as_array().cloned() {
+                            group_by(arr, child_keys, child_keys, collapse)
+                        } else {
+                            children_val
+                        };
+                        obj.insert("children".to_string(), children);
+                    }
+                    if collapse && obj.len() == 1 {
+                        obj.into_iter().next().unwrap().1
+                    } else if collapse && obj.len() == 2 && obj.contains_key("children") {
+                        let children = obj.shift_remove("children").unwrap();
+                        let (_, other_val) = obj.into_iter().next().unwrap();
+                        let key_str = match other_val {
+                            Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        let mut m = Map::new();
+                        m.insert(key_str, children);
+                        Value::Object(m)
+                    } else {
+                        Value::Object(obj)
+                    }
+                }
+                other => other,
+            };
+            out.push(val);
+        }
+        Value::Array(out)
+    }
+}
+
+fn child_dict(node: &SymbolNode, remaining_depth: i32) -> Value {
+    let mut m = Map::new();
+    m.insert("name".to_string(), json!(node.name));
+    m.insert("kind".to_string(), json!(symbol_kind_name(node.kind)));
+    m.insert(
+        "body_location".to_string(),
+        json!({
+            "start_line": node.range.start_line,
+            "end_line": node.range.end_line
+        }),
+    );
+    if remaining_depth > 0 {
+        let kids: Vec<Value> = node
+            .children
+            .iter()
+            .map(|c| child_dict(c, remaining_depth - 1))
+            .collect();
+        if !kids.is_empty() {
+            m.insert(
+                "children".to_string(),
+                group_by(kids, &["kind"], &["kind"], true),
+            );
+        }
+    }
+    Value::Object(m)
+}
+
+pub fn symbol_body<'a>(node: &SymbolNode, text: &'a str) -> &'a str {
+    let (s, e) = range_to_bytes(text, &node.range);
+    text.get(s..e).unwrap_or("")
+}
+
+pub fn found_to_dict(
+    found: &FoundSymbol,
+    relative_path: &str,
+    text: &str,
+    depth: i32,
+    include_body: bool,
+) -> Value {
+    let node = found.node;
+    let mut m = Map::new();
+    m.insert("name_path".to_string(), json!(found.name_path));
+    m.insert("kind".to_string(), json!(symbol_kind_name(node.kind)));
+    m.insert("relative_path".to_string(), json!(relative_path));
+    m.insert(
+        "body_location".to_string(),
+        json!({
+            "start_line": node.range.start_line,
+            "end_line": node.range.end_line
+        }),
+    );
+    if include_body {
+        m.insert("body".to_string(), json!(symbol_body(node, text)));
+    } else if depth > 0 {
+        let kids: Vec<Value> = node
+            .children
+            .iter()
+            .map(|c| child_dict(c, depth - 1))
+            .collect();
+        if !kids.is_empty() {
+            m.insert(
+                "children".to_string(),
+                group_by(kids, &["kind"], &["kind"], true),
+            );
+        }
+    }
+    Value::Object(m)
+}
+
+fn overview_dict(node: &SymbolNode, depth: i32) -> Value {
+    let mut m = Map::new();
+    m.insert("name".to_string(), json!(node.name));
+    m.insert("kind".to_string(), json!(symbol_kind_name(node.kind)));
+    if depth > 0 {
+        let kids: Vec<Value> = node
+            .children
+            .iter()
+            .filter(|c| !is_low_level(c.kind))
+            .map(|c| overview_dict(c, depth - 1))
+            .collect();
+        if !kids.is_empty() {
+            m.insert(
+                "children".to_string(),
+                group_by(kids, &["kind"], &["kind"], true),
+            );
+        }
+    }
+    Value::Object(m)
+}
+
+pub fn overview_json(roots: &[SymbolNode], depth: i32) -> String {
+    let items: Vec<Value> = roots
+        .iter()
+        .filter(|n| !is_low_level(n.kind))
+        .map(|n| overview_dict(n, depth))
+        .collect();
+    let grouped = group_by(items, &["kind"], &["kind"], true);
+    serde_json::to_string(&grouped).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<SymbolNode> {
+        let raw = json!([
+            {
+                "name": "Foo",
+                "kind": 5,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 9, "character": 1}},
+                "selectionRange": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 9}},
+                "children": [
+                    {
+                        "name": "bar",
+                        "kind": 6,
+                        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 3, "character": 5}},
+                        "selectionRange": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 11}}
+                    }
+                ]
+            },
+            {
+                "name": "top",
+                "kind": 13,
+                "range": {"start": {"line": 11, "character": 0}, "end": {"line": 11, "character": 10}},
+                "selectionRange": {"start": {"line": 11, "character": 4}, "end": {"line": 11, "character": 7}}
+            }
+        ]);
+        parse_document_symbols(&raw)
+    }
+
+    #[test]
+    fn matching_and_name_paths() {
+        let roots = sample();
+        let m = find_matching(&roots, "bar", false, &[], &[]);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].name_path, "Foo/bar");
+        let m = find_matching(&roots, "Foo/bar", false, &[], &[]);
+        assert_eq!(m.len(), 1);
+        let m = find_matching(&roots, "/bar", false, &[], &[]);
+        assert!(m.is_empty());
+        let m = find_matching(&roots, "/Foo/bar", false, &[], &[]);
+        assert_eq!(m.len(), 1);
+        let m = find_matching(&roots, "ba", true, &[], &[]);
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn rust_impl_name_path_aliases() {
+        let raw = json!([{
+            "name": "impl Score",
+            "kind": 19,
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 5, "character": 1}},
+            "selectionRange": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 10}},
+            "children": [{
+                "name": "validate",
+                "kind": 6,
+                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 1}},
+                "selectionRange": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}}
+            }]
+        }]);
+        let roots = parse_document_symbols(&raw);
+        for pat in [
+            "Score/validate",
+            "impl Score/validate",
+            "/Score/validate",
+            "validate",
+        ] {
+            let m = find_matching(&roots, pat, false, &[], &[]);
+            assert_eq!(m.len(), 1, "pattern {pat}");
+        }
+        // Trait impl: "impl Trait for Type" -> Type/...
+        let raw2 = json!([{
+            "name": "impl<T> From<T> for Widget<T>",
+            "kind": 19,
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 5, "character": 1}},
+            "selectionRange": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 10}},
+            "children": [{
+                "name": "from",
+                "kind": 6,
+                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 1}},
+                "selectionRange": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 12}}
+            }]
+        }]);
+        let roots2 = parse_document_symbols(&raw2);
+        assert_eq!(
+            find_matching(&roots2, "Widget/from", false, &[], &[]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn overview_groups_by_kind() {
+        let roots = sample();
+        let out = overview_json(&roots, 1);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["Class"][0]["Foo"]["Method"][0], "bar");
+        // low level top-level symbol is omitted
+        assert!(v.get("Variable").is_none());
+    }
+
+    #[test]
+    fn grouping_preserves_field_order() {
+        let items = vec![json!({
+            "name_path": "A/b",
+            "kind": "Method",
+            "relative_path": "x.ts",
+            "body_location": {"start_line": 1, "end_line": 2},
+            "content_around_reference": "...",
+            "reference_line": 2
+        })];
+        let grouped = group_symbol_dicts(items, &["relative_path", "kind"], &["kind"], true);
+        let s = grouped.to_string();
+        let pos = |key: &str| s.find(key).unwrap();
+        assert!(pos("name_path") < pos("body_location"));
+        assert!(pos("body_location") < pos("content_around_reference"));
+        assert!(pos("content_around_reference") < pos("reference_line"));
+    }
+
+    #[test]
+    fn deepest_containing_symbol() {
+        let roots = sample();
+        let f = deepest_containing(&roots, 2, 0).unwrap();
+        assert_eq!(f.name_path, "Foo/bar");
+        let f = deepest_containing(&roots, 0, 7).unwrap();
+        assert_eq!(f.name_path, "Foo");
+        assert!(deepest_containing(&roots, 50, 0).is_none());
+    }
+}

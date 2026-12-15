@@ -1,0 +1,1535 @@
+//! Filesystem helpers for the serena-rs toolkit: root-scoped path resolution,
+//! ignore-aware project walking, fnmatch/glob matching, directory listing and
+//! regex-based pattern search. Mirrors the Serena (Python) tool semantics.
+
+use anyhow::{Context, Result, bail};
+use globset::GlobMatcher;
+use ignore::WalkBuilder;
+use regex::Regex;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Component, Path, PathBuf};
+
+/// Directories that are always skipped by every tool, in addition to any
+/// user-provided ignore patterns.
+pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".serena",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".idea",
+    ".vscode",
+];
+
+/// Common source-code extensions used by code-file filtering.
+pub const CODE_EXTENSIONS: &[&str] = &[
+    "rs", "py", "pyi", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "c", "h", "cc", "cpp",
+    "hpp", "cxx", "cs", "rb", "php", "swift", "kt", "kts", "scala", "sh", "bash", "zsh", "lua",
+    "pl", "r", "m", "ex", "exs", "erl", "hs", "ml", "clj", "sql", "vue", "svelte", "html", "css",
+    "scss", "json", "yaml", "yml", "toml", "md", "tex",
+];
+
+// ---------------------------------------------------------------------------
+// Path resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve a user-provided relative path against the project root.
+///
+/// Empty strings and "." resolve to the root itself. Absolute paths are
+/// rejected, as are paths whose ".." components escape the root or whose
+/// symlinks lead outside the canonical root. For paths that do not exist yet,
+/// the nearest existing ancestor is canonicalized and the remaining components
+/// are appended, so new files inside the root still resolve.
+pub fn resolve_within_root(root: &Path, rel: &str) -> Result<PathBuf> {
+    let canonical_root = fs::canonicalize(root)
+        .with_context(|| format!("cannot resolve project root: {}", root.display()))?;
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        bail!("absolute path is not allowed: {rel}");
+    }
+
+    let mut comps: Vec<std::ffi::OsString> = Vec::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(c) => comps.push(c.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if comps.pop().is_none() {
+                    bail!("path escapes the project root: {rel}");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("absolute path is not allowed: {rel}");
+            }
+        }
+    }
+
+    let mut lexical = canonical_root.clone();
+    for c in &comps {
+        lexical.push(c);
+    }
+
+    // Find the deepest existing ancestor (including broken symlinks, which
+    // must not be treated as nonexistent) and canonicalize it.
+    let mut ancestor = lexical.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if fs::symlink_metadata(ancestor).is_ok() {
+            break;
+        }
+        let Some(name) = ancestor.file_name() else {
+            bail!("path escapes the project root: {rel}");
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            bail!("path escapes the project root: {rel}");
+        };
+        ancestor = parent;
+    }
+    let mut resolved =
+        fs::canonicalize(ancestor).with_context(|| format!("cannot resolve path: {rel}"))?;
+    for c in suffix.into_iter().rev() {
+        resolved.push(c);
+    }
+
+    if !resolved.starts_with(&canonical_root) {
+        bail!("path escapes the project root: {rel}");
+    }
+    Ok(resolved)
+}
+
+/// Convert an absolute path into a "/"-separated string relative to root.
+/// Paths outside root are returned as-is.
+pub fn rel_string(root: &Path, path: &Path) -> String {
+    let s = match path.strip_prefix(root) {
+        Ok(r) => r.to_string_lossy().into_owned(),
+        Err(_) => path.to_string_lossy().into_owned(),
+    };
+    let s = s.replace('\\', "/");
+    if s.is_empty() { ".".to_string() } else { s }
+}
+
+/// Relative path of "path" under "start" ("" when not under it).
+fn rel_to(start: &Path, path: &Path) -> String {
+    path.strip_prefix(start)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Ignore handling
+// ---------------------------------------------------------------------------
+
+/// True when "rel" (relative to root, "/"-separated) should be ignored.
+///
+/// "ignored" patterns work like gitignore-ish globs:
+/// - a pattern containing glob characters ("*", "?", "[") is matched with
+///   globset against the full rel path, its ancestor prefixes and its basename;
+/// - a plain pattern is matched as a path component / prefix (e.g. "generated"
+///   matches "generated/x.rs" and "a/generated/b.rs" but not "generated2/x");
+/// - a trailing "/" marks a directory pattern (matched like a plain name).
+///
+/// The default ignored directories (node_modules, target, .git, ...) always
+/// apply.
+pub fn is_ignored_path(root: &Path, rel: &str, ignored: &[String]) -> bool {
+    let _ = root;
+    IgnoreMatcher::new(ignored).is_ignored(rel)
+}
+
+fn has_glob_chars(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+enum CompiledPattern {
+    Plain {
+        anchored: bool,
+        name: String,
+        middle: String,
+        suffix: String,
+    },
+    Glob {
+        matcher: Option<GlobMatcher>,
+        anchored: bool,
+    },
+}
+
+impl CompiledPattern {
+    fn compile(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let anchored = trimmed.starts_with('/');
+        let pat = trimmed.trim_start_matches('/');
+        if pat.is_empty() {
+            return None;
+        }
+        let p = pat.trim_end_matches('/');
+        if p.is_empty() {
+            return None;
+        }
+        if has_glob_chars(p) {
+            let matcher = if anchored {
+                // Baştaki "/" yalnızca kökü hedefler: "*" yol ayırıcısını geçmez.
+                globset::GlobBuilder::new(p)
+                    .literal_separator(true)
+                    .build()
+                    .ok()
+                    .map(|g| g.compile_matcher())
+            } else {
+                globset::Glob::new(p).ok().map(|g| g.compile_matcher())
+            };
+            Some(CompiledPattern::Glob { matcher, anchored })
+        } else {
+            Some(CompiledPattern::Plain {
+                anchored,
+                name: p.to_string(),
+                middle: format!("/{p}/"),
+                suffix: format!("/{p}"),
+            })
+        }
+    }
+
+    fn matches(&self, rel: &str) -> bool {
+        let root_match = |name: &str| {
+            rel == name || (rel.starts_with(name) && rel.as_bytes().get(name.len()) == Some(&b'/'))
+        };
+        match self {
+            CompiledPattern::Plain {
+                anchored,
+                name,
+                middle,
+                suffix,
+            } => {
+                root_match(name)
+                    || (!*anchored
+                        && (rel.contains(middle.as_str()) || rel.ends_with(suffix.as_str())))
+            }
+            CompiledPattern::Glob { matcher, anchored } => {
+                let Some(m) = matcher else {
+                    return false;
+                };
+                if *anchored {
+                    return m.is_match(rel);
+                }
+                if m.is_match(rel) {
+                    return true;
+                }
+                let mut idx = 0;
+                while let Some(pos) = rel[idx..].find('/') {
+                    let end = idx + pos;
+                    if m.is_match(&rel[..end]) {
+                        return true;
+                    }
+                    idx = end + 1;
+                }
+                let base = rel.rsplit('/').next().unwrap_or(rel);
+                m.is_match(base)
+            }
+        }
+    }
+}
+
+/// Precompiled matcher for "ignored_paths" so walking does not recompile globs
+/// for every entry.
+pub struct IgnoreMatcher {
+    patterns: Vec<CompiledPattern>,
+}
+
+impl IgnoreMatcher {
+    pub fn new(ignored: &[String]) -> Self {
+        let patterns = ignored
+            .iter()
+            .filter_map(|p| CompiledPattern::compile(p))
+            .collect();
+        IgnoreMatcher { patterns }
+    }
+
+    pub fn is_ignored(&self, rel: &str) -> bool {
+        let rel = rel.replace('\\', "/");
+        let rel = rel.trim_start_matches("./");
+        if rel.is_empty() || rel == "." {
+            return false;
+        }
+        if rel.split('/').any(|c| DEFAULT_IGNORED_DIRS.contains(&c)) {
+            return true;
+        }
+        self.patterns.iter().any(|p| p.matches(rel))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Walking
+// ---------------------------------------------------------------------------
+
+/// Options for walk_files.
+#[derive(Default)]
+pub struct WalkOpts<'a> {
+    /// Extra ignored paths (in addition to the defaults and .gitignore).
+    pub ignored_paths: &'a [String],
+    /// When set, only files with one of these extensions (case-insensitive,
+    /// without a leading dot) are returned.
+    pub extensions: Option<&'a [String]>,
+    /// Rel-path glob that kept files must match ("" = no filter).
+    pub include_glob: Option<&'a str>,
+    /// Rel-path glob that kept files must not match ("" = no filter).
+    pub exclude_glob: Option<&'a str>,
+}
+
+fn build_matcher(glob: Option<&str>) -> Result<Option<GlobMatcher>> {
+    match glob {
+        Some(g) if !g.trim().is_empty() => {
+            let g = g.replace('\\', "/");
+            let matcher = globset::Glob::new(&g)
+                .with_context(|| format!("invalid glob: {g}"))?
+                .compile_matcher();
+            Ok(Some(matcher))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Walk project files under "root" (or under "start_rel", which may be a
+/// directory or a single file and cannot escape the root), honoring
+/// .gitignore/ignore rules, skipping hidden files, the default ignored
+/// directories and "ignored_paths". Returns absolute paths, sorted.
+pub fn walk_files(root: &Path, start_rel: Option<&str>, opts: &WalkOpts) -> Result<Vec<PathBuf>> {
+    let start = resolve_within_root(root, start_rel.unwrap_or(""))?;
+    let include = build_matcher(opts.include_glob)?;
+    let exclude = build_matcher(opts.exclude_glob)?;
+    let ignore_matcher = IgnoreMatcher::new(opts.ignored_paths);
+    let ext_set: Option<std::collections::HashSet<String>> = opts
+        .extensions
+        .map(|exts| exts.iter().map(|e| e.to_ascii_lowercase()).collect());
+    let root_b = root.to_path_buf();
+
+    let mut builder = WalkBuilder::new(&start);
+    builder
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .require_git(false);
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true; // never filter the walk root itself
+        }
+        if let Some(exts) = &ext_set
+            && entry.file_type().is_some_and(|t| t.is_file())
+        {
+            let ext = entry
+                .path()
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !exts.contains(&ext) {
+                return false;
+            }
+        }
+        let rel = rel_string(&root_b, entry.path());
+        !ignore_matcher.is_ignored(&rel)
+    });
+
+    let mut out = Vec::new();
+    for entry in builder.build() {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path().to_path_buf();
+        let rel = rel_string(root, &path);
+        if let Some(inc) = &include
+            && !inc.is_match(&rel)
+        {
+            continue;
+        }
+        if let Some(exc) = &exclude
+            && exc.is_match(&rel)
+        {
+            continue;
+        }
+        if let Some(exts) = opts.extensions {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !exts.iter().any(|x| x.eq_ignore_ascii_case(&ext)) {
+                continue;
+            }
+        }
+        out.push(path);
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Walk without ignore rules: only hidden files/dirs are skipped.
+fn walk_unfiltered(root: &Path, start_rel: Option<&str>) -> Result<Vec<PathBuf>> {
+    let start = resolve_within_root(root, start_rel.unwrap_or(""))?;
+    let mut builder = WalkBuilder::new(&start);
+    builder
+        .hidden(true)
+        .parents(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false);
+    let mut out = Vec::new();
+    for entry in builder.build() {
+        let Ok(entry) = entry else { continue };
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Walk without ignore rules AND without skipping hidden files (except .git):
+/// used when skip_ignored_files=false for search_pattern. Paths stay inside
+/// the project root because resolve_within_root validates the starting point.
+fn walk_unfiltered_all(root: &Path, start_rel: Option<&str>) -> Result<Vec<PathBuf>> {
+    let start = resolve_within_root(root, start_rel.unwrap_or(""))?;
+    let mut builder = WalkBuilder::new(&start);
+    builder
+        .hidden(false)
+        .parents(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .require_git(false);
+    builder.filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        entry.file_name() != std::ffi::OsStr::new(".git")
+    });
+    let mut out = Vec::new();
+    for entry in builder.build() {
+        let Ok(entry) = entry else { continue };
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// fnmatch
+// ---------------------------------------------------------------------------
+
+/// Translate a shell-style fnmatch mask ("*", "?") into an anchored regex.
+/// Like Python's fnmatch, "*" also crosses "/" (so "**" behaves the same).
+pub fn fnmatch_regex(mask: &str) -> Result<Regex> {
+    let mut pat = String::from("^");
+    for c in mask.chars() {
+        match c {
+            '*' => pat.push_str(".*"),
+            '?' => pat.push('.'),
+            other => pat.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    pat.push('$');
+    Regex::new(&pat).with_context(|| format!("invalid file mask: {mask}"))
+}
+
+/// Serena find_file: search for files whose name matches "file_mask"
+/// (fnmatch-style, "*" / "?" wildcards) under "relative_path" ("" or "." =
+/// root; may be a directory).
+///
+/// A mask containing "/" is matched against the "/"-separated rel path
+/// (relative to the project root, or to "relative_path"); otherwise against
+/// the file's basename. When "skip_ignored" is false, all non-hidden files are
+/// considered (node_modules included); when true, ignore rules apply.
+/// Returns "/"-separated root-relative paths, sorted.
+pub fn find_files(
+    root: &Path,
+    file_mask: &str,
+    relative_path: &str,
+    skip_ignored: bool,
+    ignored_paths: &[String],
+) -> Result<Vec<String>> {
+    let mask = file_mask.trim();
+    if mask.is_empty() {
+        bail!("empty file mask");
+    }
+    let start_rel = if relative_path.is_empty() || relative_path.trim() == "." {
+        None
+    } else {
+        Some(relative_path)
+    };
+    let start = resolve_within_root(root, start_rel.unwrap_or(""))?;
+    let re = fnmatch_regex(mask)?;
+
+    let paths = if skip_ignored {
+        walk_files(
+            root,
+            start_rel,
+            &WalkOpts {
+                ignored_paths,
+                ..Default::default()
+            },
+        )?
+    } else {
+        walk_unfiltered(root, start_rel)?
+    };
+
+    let mut out = Vec::new();
+    for path in paths {
+        let matched = if mask.contains('/') {
+            let rel = rel_string(root, &path);
+            if re.is_match(&rel) {
+                true
+            } else {
+                let under_start = rel_to(&start, &path);
+                !under_start.is_empty() && re.is_match(&under_start)
+            }
+        } else {
+            let base = path
+                .file_name()
+                .map(|b| b.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            re.is_match(&base)
+        };
+        if matched {
+            out.push(rel_string(root, &path));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// list_dir
+// ---------------------------------------------------------------------------
+
+/// Serena list_dir: direct children of "relative_path" ("" or "." = root).
+/// Returns (root-relative path, is_dir) pairs sorted by path. With
+/// "recursive", descends into subdirectories. When skip_ignored_files is true
+/// hidden entries, .gitignore matches, the default ignored directories and
+/// "ignored_paths" are skipped; when false all entries are listed.
+pub fn list_dir(
+    root: &Path,
+    relative_path: &str,
+    recursive: bool,
+    ignored_paths: &[String],
+    skip_ignored_files: bool,
+) -> Result<Vec<(String, bool)>> {
+    let dir = resolve_within_root(
+        root,
+        if relative_path.trim().is_empty() {
+            "."
+        } else {
+            relative_path
+        },
+    )?;
+    let meta =
+        fs::metadata(&dir).with_context(|| format!("path does not exist: {}", dir.display()))?;
+    if !meta.is_dir() {
+        bail!("not a directory: {}", dir.display());
+    }
+
+    let ignore_matcher = IgnoreMatcher::new(ignored_paths);
+    let root_b = root.to_path_buf();
+    let mut builder = WalkBuilder::new(&dir);
+    builder.require_git(false);
+    if skip_ignored_files {
+        builder
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .ignore(true);
+        builder.filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let rel = rel_string(&root_b, entry.path());
+            !ignore_matcher.is_ignored(&rel)
+        });
+    } else {
+        builder
+            .hidden(false)
+            .parents(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false);
+    }
+    if !recursive {
+        builder.max_depth(Some(1));
+    }
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for entry in builder.build() {
+        let Ok(entry) = entry else { continue };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        out.push((rel_string(root, entry.path()), is_dir));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+/// Options for search_pattern.
+#[derive(Clone)]
+pub struct SearchOpts<'a> {
+    /// Directory or single file to search (None/"" = whole project).
+    pub relative_path: Option<&'a str>,
+    pub context_lines_before: usize,
+    pub context_lines_after: usize,
+    /// Restrict walked files to CODE_EXTENSIONS.
+    pub restrict_search_to_code_files: bool,
+    pub paths_include_glob: Option<&'a str>,
+    pub paths_exclude_glob: Option<&'a str>,
+    /// Match across the whole file content (spanning multiple lines) instead
+    /// of line by line.
+    pub multiline: bool,
+    pub case_insensitive: bool,
+    /// Whether to apply ignore rules and skip hidden files (default true).
+    pub skip_ignored_files: bool,
+}
+
+impl Default for SearchOpts<'_> {
+    fn default() -> Self {
+        Self {
+            relative_path: None,
+            context_lines_before: 0,
+            context_lines_after: 0,
+            restrict_search_to_code_files: false,
+            paths_include_glob: None,
+            paths_exclude_glob: None,
+            multiline: false,
+            case_insensitive: false,
+            skip_ignored_files: true,
+        }
+    }
+}
+
+/// One search match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    /// "/"-separated path relative to the project root.
+    pub path: String,
+    /// 0-based start line of the match.
+    pub line: usize,
+    /// Matched line(s) (multi-line matches list every covered line).
+    pub matched_lines: Vec<String>,
+    /// (line number, text) pairs before the match.
+    pub context_before: Vec<(usize, String)>,
+    /// (line number, text) pairs after the match.
+    pub context_after: Vec<(usize, String)>,
+}
+
+/// True when the file's extension is in CODE_EXTENSIONS.
+pub fn is_code_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    CODE_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Serena search_for_pattern: regex search over project files. Rust "regex"
+/// syntax (no lookaround). Files are walked with ignore rules applied; binary
+/// / non-UTF-8 files and read errors are skipped silently. Hits are ordered
+/// by file (walk order) and then by line; several matches on the same line
+/// collapse into one hit.
+pub fn search_pattern(
+    root: &Path,
+    ignored_paths: &[String],
+    pattern: &str,
+    opts: &SearchOpts,
+) -> Result<Vec<SearchHit>> {
+    let mut src = String::new();
+    if opts.case_insensitive {
+        src.push_str("(?i)");
+    }
+    if opts.multiline {
+        src.push_str("(?s)(?m)");
+    }
+    src.push_str(pattern);
+    let re = Regex::new(&src).with_context(|| format!("invalid regex: {pattern}"))?;
+
+    let rel_path = opts.relative_path.map(str::trim).unwrap_or("");
+    let start = resolve_within_root(root, rel_path)?;
+    if !rel_path.is_empty() && !start.exists() {
+        bail!("path does not exist: {rel_path}");
+    }
+    let single_file = fs::metadata(&start).map(|m| m.is_file()).unwrap_or(false);
+
+    let include = build_matcher(opts.paths_include_glob)?;
+    let exclude = build_matcher(opts.paths_exclude_glob)?;
+
+    let files: Vec<PathBuf> = if single_file {
+        vec![start.clone()]
+    } else if opts.skip_ignored_files {
+        walk_files(
+            root,
+            Some(rel_path),
+            &WalkOpts {
+                ignored_paths,
+                ..Default::default()
+            },
+        )?
+    } else {
+        walk_unfiltered_all(root, Some(rel_path))?
+    };
+
+    let mut selected: Vec<(String, PathBuf)> = Vec::new();
+    for path in files {
+        let rel = rel_string(root, &path);
+        if let Some(inc) = &include
+            && !inc.is_match(&rel)
+        {
+            continue;
+        }
+        if let Some(exc) = &exclude
+            && exc.is_match(&rel)
+        {
+            continue;
+        }
+        // The code-extension filter applies to walked files only; an
+        // explicitly named single file is always searched.
+        if !single_file && opts.restrict_search_to_code_files && !is_code_file(&path) {
+            continue;
+        }
+        selected.push((rel, path));
+    }
+
+    let run_one = |(rel, path): &(String, PathBuf)| -> Vec<SearchHit> {
+        if opts.multiline {
+            search_multiline(&re, rel, path, opts)
+        } else {
+            search_lines(&re, rel, path, opts)
+        }
+    };
+
+    if selected.len() < 4 {
+        let mut hits = Vec::new();
+        for item in &selected {
+            hits.extend(run_one(item));
+        }
+        return Ok(hits);
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(selected.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut per_file: Vec<(usize, Vec<SearchHit>)> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = selected.get(idx) else { break };
+                        out.push((idx, run_one(item)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        for h in handles {
+            per_file.extend(h.join().expect("search worker panicked"));
+        }
+    });
+    per_file.sort_by_key(|(idx, _)| *idx);
+    let mut hits = Vec::new();
+    for (_, file_hits) in per_file {
+        hits.extend(file_hits);
+    }
+    Ok(hits)
+}
+
+/// Read all lines (invalid UTF-8 => skip the file) and run the regex per line.
+fn search_lines(re: &Regex, rel: &str, path: &Path, opts: &SearchOpts) -> Vec<SearchHit> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut readable = true;
+    for line in BufReader::new(file).lines() {
+        match line {
+            Ok(l) => lines.push(l),
+            Err(_) => {
+                readable = false;
+                break;
+            }
+        }
+    }
+    if !readable {
+        return Vec::new();
+    }
+
+    let before = opts.context_lines_before;
+    let after = opts.context_lines_after;
+    let mut hits = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !re.is_match(line) {
+            continue;
+        }
+        let ctx_start = i.saturating_sub(before);
+        let ctx_end = (i + after + 1).min(lines.len());
+        hits.push(SearchHit {
+            path: rel.to_string(),
+            line: i,
+            matched_lines: vec![line.clone()],
+            context_before: (ctx_start..i).map(|n| (n, lines[n].clone())).collect(),
+            context_after: ((i + 1)..ctx_end).map(|n| (n, lines[n].clone())).collect(),
+        });
+    }
+    hits
+}
+
+/// Read the whole file (invalid UTF-8 => skip) and find matches spanning
+/// multiple lines.
+fn search_multiline(re: &Regex, rel: &str, path: &Path, opts: &SearchOpts) -> Vec<SearchHit> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let bytes = text.as_bytes();
+
+    // Byte offset where each line starts.
+    let mut starts: Vec<usize> = vec![0];
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    // Line contents without terminators.
+    let mut lines: Vec<&str> = Vec::with_capacity(starts.len());
+    for k in 0..starts.len() {
+        let s = starts[k];
+        let e = if k + 1 < starts.len() {
+            starts[k + 1]
+        } else {
+            text.len()
+        };
+        let mut end = e;
+        if end > s && bytes[end - 1] == b'\n' {
+            end -= 1;
+            if end > s && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+        }
+        lines.push(&text[s..end]);
+    }
+    // A trailing newline creates a phantom empty last line; drop it.
+    if bytes.last() == Some(&b'\n') {
+        lines.pop();
+        starts.pop();
+    }
+
+    let line_of = |off: usize| -> usize {
+        match starts.binary_search(&off) {
+            Ok(k) => k,
+            Err(k) => k - 1,
+        }
+    };
+
+    let before = opts.context_lines_before;
+    let after = opts.context_lines_after;
+    let mut hits = Vec::new();
+    let mut last_start_line: Option<usize> = None;
+    for m in re.find_iter(&text) {
+        let start_line = line_of(m.start());
+        if last_start_line == Some(start_line) {
+            continue; // several matches on the same start line: single hit
+        }
+        last_start_line = Some(start_line);
+        let mut end_line = line_of(m.end());
+        // A non-empty match ending exactly at a line boundary covers up to the
+        // previous line (the trailing newline is a separator). Never decrement
+        // for zero-width matches or single-line matches: that would underflow
+        // or produce end_line < start_line.
+        if m.start() < m.end()
+            && end_line > start_line
+            && m.end() < text.len()
+            && starts.binary_search(&m.end()).is_ok()
+        {
+            end_line -= 1;
+        }
+        let ctx_start = start_line.saturating_sub(before);
+        let ctx_end = (end_line + after + 1).min(lines.len());
+        hits.push(SearchHit {
+            path: rel.to_string(),
+            line: start_line,
+            matched_lines: (start_line..=end_line)
+                .map(|k| lines[k].to_string())
+                .collect(),
+            context_before: (ctx_start..start_line)
+                .map(|n| (n, lines[n].to_string()))
+                .collect(),
+            context_after: ((end_line + 1)..ctx_end)
+                .map(|n| (n, lines[n].to_string()))
+                .collect(),
+        });
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "serena-fsutil-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let p = resolve_within_root(root, rel).unwrap();
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, contents).unwrap();
+    }
+
+    fn rels(root: &Path, paths: &[PathBuf]) -> Vec<String> {
+        paths.iter().map(|p| rel_string(root, p)).collect()
+    }
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resolve_within_root_basic_and_rejections() {
+        let root = temp_root("resolve");
+        assert_eq!(resolve_within_root(&root, "").unwrap(), root);
+        assert_eq!(resolve_within_root(&root, ".").unwrap(), root);
+        assert_eq!(resolve_within_root(&root, "a/b").unwrap(), root.join("a/b"));
+        assert_eq!(
+            resolve_within_root(&root, "./a/./b").unwrap(),
+            root.join("a/b")
+        );
+        assert!(resolve_within_root(&root, "../x").is_err());
+        assert!(resolve_within_root(&root, "/etc/passwd").is_err());
+        assert!(resolve_within_root(&root, "a/../../x").is_err());
+        assert!(resolve_within_root(&root, "a/../b").is_ok()); // stays inside
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn is_ignored_path_defaults_and_patterns() {
+        let root = temp_root("ignore");
+        assert!(is_ignored_path(&root, "node_modules/pkg/index.js", &[]));
+        assert!(is_ignored_path(&root, "a/target/debug/x.rs", &[]));
+        assert!(is_ignored_path(&root, ".git/config", &[]));
+        assert!(!is_ignored_path(&root, "src/main.rs", &[]));
+
+        assert!(is_ignored_path(
+            &root,
+            "generated/x.rs",
+            &owned(&["generated"])
+        ));
+        assert!(is_ignored_path(
+            &root,
+            "src/generated/y.rs",
+            &owned(&["generated"])
+        ));
+        assert!(!is_ignored_path(
+            &root,
+            "generated_other/x.rs",
+            &owned(&["generated"])
+        ));
+
+        assert!(is_ignored_path(
+            &root,
+            "src/app.min.js",
+            &owned(&["*.min.js"])
+        ));
+        assert!(!is_ignored_path(&root, "src/app.js", &owned(&["*.min.js"])));
+        assert!(is_ignored_path(&root, "dist/a.js", &owned(&["dist/"])));
+        assert!(is_ignored_path(
+            &root,
+            "vendor/lib/v.rs",
+            &owned(&["vendor/"])
+        ));
+        assert!(!is_ignored_path(&root, "src/main.rs", &owned(&["vendor/"])));
+        assert!(is_ignored_path(&root, "main.rs", &owned(&["/*.rs"])));
+        assert!(!is_ignored_path(&root, "src/main.rs", &owned(&["/*.rs"])));
+        assert!(is_ignored_path(
+            &root,
+            "vendor/lib.rs",
+            &owned(&["/vendor/"])
+        ));
+        assert!(!is_ignored_path(
+            &root,
+            "src/vendor/lib.rs",
+            &owned(&["/vendor/"])
+        ));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn walk_files_respects_ignore_rules_and_filters() {
+        let root = temp_root("walk");
+        write(&root, ".gitignore", "app.log\nsecret/\n");
+        write(&root, "src/main.rs", "fn main() {}\n");
+        write(&root, "src/lib.rs", "pub fn f() {}\n");
+        write(&root, "app.log", "junk\n");
+        write(&root, "secret/s.txt", "junk\n");
+        write(&root, "node_modules/x.js", "junk\n");
+        write(&root, "generated/g.rs", "junk\n");
+        write(&root, ".hidden.txt", "junk\n");
+
+        let no_ignored: Vec<String> = Vec::new();
+        let opts = WalkOpts {
+            ignored_paths: &owned(&["generated"]),
+            extensions: None,
+            include_glob: None,
+            exclude_glob: None,
+        };
+        let files = walk_files(&root, None, &opts).unwrap();
+        assert_eq!(rels(&root, &files), vec!["src/lib.rs", "src/main.rs"]);
+
+        // Extension filter: node_modules is always skipped, so nothing matches.
+        let js_only = WalkOpts {
+            ignored_paths: &no_ignored,
+            extensions: Some(&owned(&["js"])),
+            include_glob: None,
+            exclude_glob: None,
+        };
+        assert!(walk_files(&root, None, &js_only).unwrap().is_empty());
+
+        // Include glob.
+        let inc = WalkOpts {
+            ignored_paths: &no_ignored,
+            extensions: None,
+            include_glob: Some("src/**"),
+            exclude_glob: None,
+        };
+        assert_eq!(
+            rels(&root, &walk_files(&root, None, &inc).unwrap()),
+            vec!["src/lib.rs", "src/main.rs"]
+        );
+
+        // Exclude glob + subdir start.
+        let exc = WalkOpts {
+            ignored_paths: &no_ignored,
+            extensions: None,
+            include_glob: None,
+            exclude_glob: Some("src/main.rs"),
+        };
+        assert_eq!(
+            rels(&root, &walk_files(&root, Some("src"), &exc).unwrap()),
+            vec!["src/lib.rs"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn find_files_basename_and_path_masks() {
+        let root = temp_root("find");
+        write(&root, "src/main.rs", "x\n");
+        write(&root, "src/bin/tool.rs", "x\n");
+        write(&root, "tests/it.rs", "x\n");
+        write(&root, "node_modules/pkg.js", "x\n");
+
+        let no_ignored: Vec<String> = Vec::new();
+        let all_rs = find_files(&root, "*.rs", "", true, &no_ignored).unwrap();
+        assert_eq!(
+            all_rs,
+            vec!["src/bin/tool.rs", "src/main.rs", "tests/it.rs"]
+        );
+
+        assert_eq!(
+            find_files(&root, "main.rs", "", true, &no_ignored).unwrap(),
+            vec!["src/main.rs"]
+        );
+        assert_eq!(
+            find_files(&root, "?ain.rs", "", true, &no_ignored).unwrap(),
+            vec!["src/main.rs"]
+        );
+        // Path mask: fnmatch semantics ("*" crosses "/").
+        assert_eq!(
+            find_files(&root, "src/*.rs", "", true, &no_ignored).unwrap(),
+            vec!["src/bin/tool.rs", "src/main.rs"]
+        );
+        assert_eq!(
+            find_files(&root, "*.rs", "src", true, &no_ignored).unwrap(),
+            vec!["src/bin/tool.rs", "src/main.rs"]
+        );
+        // skip_ignored=false includes node_modules.
+        assert_eq!(
+            find_files(&root, "*.js", "", false, &no_ignored).unwrap(),
+            vec!["node_modules/pkg.js"]
+        );
+        assert!(
+            find_files(&root, "*.js", "", true, &no_ignored)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(find_files(&root, "", "", true, &no_ignored).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn list_dir_direct_recursive_and_errors() {
+        let root = temp_root("listdir");
+        write(&root, "a/one.txt", "x\n");
+        write(&root, "a/sub/two.txt", "x\n");
+        write(&root, "b.rs", "x\n");
+        write(&root, "top.txt", "x\n");
+
+        assert_eq!(
+            list_dir(&root, "", false, &[], true).unwrap(),
+            vec![
+                ("a".to_string(), true),
+                ("b.rs".to_string(), false),
+                ("top.txt".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            list_dir(&root, "a", true, &[], true).unwrap(),
+            vec![
+                ("a/one.txt".to_string(), false),
+                ("a/sub".to_string(), true),
+                ("a/sub/two.txt".to_string(), false),
+            ]
+        );
+        assert!(list_dir(&root, "missing", false, &[], true).is_err());
+        assert!(list_dir(&root, "b.rs", false, &[], true).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_line_mode_context_filters_and_code_only() {
+        let root = temp_root("search");
+        write(
+            &root,
+            "src/a.rs",
+            "fn main() {}\nlet x = 1;\ntodo later\nlet y = todo();\n",
+        );
+        write(&root, "notes/todo.txt", "todo here\n");
+        write(&root, "target/debug/junk.rs", "todo\n");
+
+        let no_ignored: Vec<String> = Vec::new();
+        let opts = SearchOpts {
+            relative_path: None,
+            context_lines_before: 1,
+            context_lines_after: 1,
+            restrict_search_to_code_files: false,
+            paths_include_glob: None,
+            paths_exclude_glob: None,
+            multiline: false,
+            case_insensitive: false,
+            skip_ignored_files: true,
+        };
+        let hits = search_pattern(&root, &no_ignored, "todo", &opts).unwrap();
+        // target/ is always skipped; notes sorts before src.
+        assert_eq!(
+            hits,
+            vec![
+                SearchHit {
+                    path: "notes/todo.txt".into(),
+                    line: 0,
+                    matched_lines: vec!["todo here".into()],
+                    context_before: vec![],
+                    context_after: vec![],
+                },
+                SearchHit {
+                    path: "src/a.rs".into(),
+                    line: 2,
+                    matched_lines: vec!["todo later".into()],
+                    context_before: vec![(1, "let x = 1;".into())],
+                    context_after: vec![(3, "let y = todo();".into())],
+                },
+                SearchHit {
+                    path: "src/a.rs".into(),
+                    line: 3,
+                    matched_lines: vec!["let y = todo();".into()],
+                    context_before: vec![(2, "todo later".into())],
+                    context_after: vec![],
+                },
+            ]
+        );
+
+        // Code files only: readme.md drops out.
+        let code_only = SearchOpts {
+            restrict_search_to_code_files: true,
+            ..opts.clone()
+        };
+        let hits = search_pattern(&root, &no_ignored, "todo", &code_only).unwrap();
+        assert!(hits.iter().all(|h| h.path == "src/a.rs"));
+        assert_eq!(hits.len(), 2);
+
+        // Include glob.
+        let inc = SearchOpts {
+            paths_include_glob: Some("notes/**"),
+            ..opts.clone()
+        };
+        let hits = search_pattern(&root, &no_ignored, "todo", &inc).unwrap();
+        assert!(hits.iter().all(|h| h.path == "notes/todo.txt"));
+        assert_eq!(hits.len(), 1);
+
+        // Case-insensitive.
+        let ci = SearchOpts {
+            case_insensitive: true,
+            ..opts.clone()
+        };
+        let hits = search_pattern(&root, &no_ignored, "TODO", &ci).unwrap();
+        assert_eq!(hits.len(), 3);
+
+        // Single file target.
+        let single = SearchOpts {
+            relative_path: Some("src/a.rs"),
+            ..opts.clone()
+        };
+        let hits = search_pattern(&root, &no_ignored, "todo", &single).unwrap();
+        assert!(hits.iter().all(|h| h.path == "src/a.rs"));
+
+        // Invalid regex is an error.
+        assert!(search_pattern(&root, &no_ignored, "(unclosed", &opts).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_multiline_spans_and_dedup() {
+        let root = temp_root("multiline");
+        write(&root, "src/m.txt", "start\nmiddle\nend\nother\n");
+
+        let no_ignored: Vec<String> = Vec::new();
+        let ml = SearchOpts {
+            multiline: true,
+            context_lines_before: 0,
+            context_lines_after: 0,
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &no_ignored, "start.*end", &ml).unwrap();
+        assert_eq!(
+            hits,
+            vec![SearchHit {
+                path: "src/m.txt".into(),
+                line: 0,
+                matched_lines: vec!["start".into(), "middle".into(), "end".into()],
+                context_before: vec![],
+                context_after: vec![],
+            }]
+        );
+
+        // Line mode cannot match across lines.
+        let line_mode = SearchOpts::default();
+        assert!(
+            search_pattern(&root, &no_ignored, "start.*end", &line_mode)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Matches within one line collapse into a single hit.
+        write(&root, "src/dup.txt", "foo boo\n");
+        let hits = search_pattern(&root, &no_ignored, "boo", &line_mode).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 0);
+
+        // Multiline matches that stay within one line remain separate hits.
+        let hits = search_pattern(&root, &no_ignored, "e", &ml).unwrap();
+        let paths_lines: Vec<(String, usize)> =
+            hits.iter().map(|h| (h.path.clone(), h.line)).collect();
+        assert_eq!(
+            paths_lines,
+            vec![
+                ("src/m.txt".into(), 1),
+                ("src/m.txt".into(), 2),
+                ("src/m.txt".into(), 3)
+            ]
+        );
+
+        // A match ending exactly on a newline covers only full lines.
+        let hits = search_pattern(&root, &no_ignored, "start\n", &ml).unwrap();
+        assert_eq!(hits[0].matched_lines, vec!["start".to_string()]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_parallel_matches_sequential_order() {
+        let root = temp_root("search-parallel");
+        let names = ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt"];
+        for (i, name) in names.iter().enumerate() {
+            write(
+                &root,
+                name,
+                &format!("needle {i} a\nneedle {i} b\nother\nneedle {i} c\n"),
+            );
+        }
+        let opts = SearchOpts {
+            context_lines_before: 1,
+            context_lines_after: 1,
+            ..Default::default()
+        };
+        let parallel = search_pattern(&root, &[], "needle", &opts).unwrap();
+        let mut expected = Vec::new();
+        for name in names {
+            let single = SearchOpts {
+                relative_path: Some(name),
+                ..opts.clone()
+            };
+            expected.extend(search_pattern(&root, &[], "needle", &single).unwrap());
+        }
+        assert_eq!(parallel, expected);
+        let lines: Vec<(&str, usize)> =
+            parallel.iter().map(|h| (h.path.as_str(), h.line)).collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("f1.txt", 0),
+                ("f1.txt", 1),
+                ("f1.txt", 3),
+                ("f2.txt", 0),
+                ("f2.txt", 1),
+                ("f2.txt", 3),
+                ("f3.txt", 0),
+                ("f3.txt", 1),
+                ("f3.txt", 3),
+                ("f4.txt", 0),
+                ("f4.txt", 1),
+                ("f4.txt", 3),
+                ("f5.txt", 0),
+                ("f5.txt", 1),
+                ("f5.txt", 3),
+                ("f6.txt", 0),
+                ("f6.txt", 1),
+                ("f6.txt", 3),
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_respects_ignored_paths() {
+        let root = temp_root("search-ign");
+        write(&root, "src/a.rs", "needle here\n");
+        write(&root, "vendor/v.rs", "needle there\n");
+
+        let no_ignored: Vec<String> = Vec::new();
+        let opts = SearchOpts::default();
+        let hits = search_pattern(&root, &no_ignored, "needle", &opts).unwrap();
+        assert_eq!(hits.len(), 2);
+
+        let hits = search_pattern(&root, &owned(&["vendor"]), "needle", &opts).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>(),
+            vec!["src/a.rs"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_within_root_rejects_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("symlink-root");
+        let outside = temp_root("symlink-outside");
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        fs::create_dir_all(outside.join("dir")).unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+
+        symlink(&outside, root.join("outdir")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("outfile")).unwrap();
+        symlink(outside.join("missing.txt"), root.join("broken-out")).unwrap();
+        symlink(outside.join("dir"), root.join("linkdir")).unwrap();
+        symlink(root.join("real"), root.join("inlink")).unwrap();
+
+        assert!(resolve_within_root(&root, "outdir").is_err());
+        assert!(resolve_within_root(&root, "outdir/secret.txt").is_err());
+        assert!(resolve_within_root(&root, "outfile").is_err());
+        assert!(resolve_within_root(&root, "broken-out").is_err());
+        assert!(resolve_within_root(&root, "linkdir/new.txt").is_err());
+        assert!(resolve_within_root(&root, "../x").is_err());
+        assert!(resolve_within_root(&root, "/etc/passwd").is_err());
+        assert!(resolve_within_root(&root, "real/../../x").is_err());
+
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let new_file = resolve_within_root(&root, "nested/new.txt").unwrap();
+        assert_eq!(new_file, canonical_root.join("nested/new.txt"));
+        let through_internal = resolve_within_root(&root, "inlink/file.txt").unwrap();
+        assert_eq!(through_internal, canonical_root.join("real/file.txt"));
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn search_multiline_zero_width_matches_do_not_panic() {
+        let root = temp_root("multiline-empty");
+        write(&root, "src/e.txt", "ba\n\nxa\n");
+        let no_ignored: Vec<String> = Vec::new();
+        let ml = SearchOpts {
+            multiline: true,
+            ..Default::default()
+        };
+        for pat in ["a*", ".*", "^", "$", "^$", "b*"] {
+            let hits = search_pattern(&root, &no_ignored, pat, &ml)
+                .unwrap_or_else(|e| panic!("pattern {pat} failed: {e}"));
+            for h in &hits {
+                assert!(!h.matched_lines.is_empty(), "pattern {pat} empty hit");
+                assert!(h.line < 3, "pattern {pat} line out of range");
+                for (n, _) in &h.context_before {
+                    assert!(*n < h.line);
+                }
+            }
+        }
+
+        let hits = search_pattern(&root, &no_ignored, "^", &ml).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.matched_lines.len() == 1));
+        let hits = search_pattern(&root, &no_ignored, "$", &ml).unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.matched_lines.len() == 1));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unfiltered_find_files_and_list_dir_ignore_consistency() {
+        let root = temp_root("unfiltered");
+        write(&root, ".gitignore", "ignored.txt\n");
+        write(&root, "ignored.txt", "x\n");
+        write(&root, "kept.txt", "x\n");
+        write(&root, ".hidden.txt", "x\n");
+        write(&root, "node_modules/pkg.js", "x\n");
+
+        let no_ignored: Vec<String> = Vec::new();
+        let found = find_files(&root, "*.txt", "", false, &no_ignored).unwrap();
+        assert!(found.contains(&"ignored.txt".to_string()));
+        assert!(found.contains(&"kept.txt".to_string()));
+        assert!(!found.contains(&".hidden.txt".to_string()));
+
+        let direct = list_dir(&root, "", false, &[], true).unwrap();
+        let rec = list_dir(&root, "", true, &[], true).unwrap();
+        assert_eq!(direct, rec);
+        assert_eq!(direct, vec![("kept.txt".to_string(), false)]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_unfiltered_includes_hidden_and_ignored_but_skips_git() {
+        let root = temp_root("search-unfiltered");
+        write(&root, ".gitignore", "ignored.txt\n");
+        write(&root, "ignored.txt", "needle ignored\n");
+        write(&root, ".hidden.txt", "needle hidden\n");
+        write(&root, "node_modules/pkg.js", "needle module\n");
+        write(&root, ".git/config", "needle git\n");
+        write(&root, "src/a.txt", "needle src\n");
+
+        let opts_skip = SearchOpts::default();
+        assert!(opts_skip.skip_ignored_files);
+        let hits = search_pattern(&root, &[], "needle", &opts_skip).unwrap();
+        let paths: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
+        assert_eq!(paths, vec!["src/a.txt"]);
+
+        let opts_all = SearchOpts {
+            skip_ignored_files: false,
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &owned(&["vendor"]), "needle", &opts_all).unwrap();
+        let paths: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
+        for expected in [
+            ".hidden.txt",
+            "ignored.txt",
+            "node_modules/pkg.js",
+            "src/a.txt",
+        ] {
+            assert!(
+                paths.contains(&expected.to_string()),
+                "missing {expected}: {paths:?}"
+            );
+        }
+        assert!(!paths.iter().any(|p| p.starts_with(".git/")), "{paths:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn list_dir_skip_ignored_false_and_true_consistency() {
+        let root = temp_root("listdir-skip");
+        write(&root, ".gitignore", "ignored.txt\n");
+        write(&root, "ignored.txt", "x\n");
+        write(&root, "kept.txt", "x\n");
+        write(&root, ".hidden.txt", "x\n");
+        write(&root, "node_modules/pkg.js", "x\n");
+        write(&root, "vendor/v.txt", "x\n");
+        write(&root, "sub/.gitignore", "inner.tmp\n");
+        write(&root, "sub/inner.tmp", "x\n");
+        write(&root, "sub/deep.txt", "x\n");
+
+        let ignored = owned(&["vendor"]);
+        let direct_all = list_dir(&root, "", false, &ignored, false).unwrap();
+        let rec_all = list_dir(&root, "", true, &ignored, false).unwrap();
+        for name in [
+            ".hidden.txt",
+            "ignored.txt",
+            "kept.txt",
+            "node_modules",
+            "vendor",
+            "sub",
+        ] {
+            assert!(
+                direct_all.iter().any(|(p, _)| p == name),
+                "direct missing {name}: {direct_all:?}"
+            );
+        }
+        assert!(direct_all.iter().all(|(p, _)| !p.contains('/')));
+        for path in [
+            ".hidden.txt",
+            "ignored.txt",
+            "node_modules/pkg.js",
+            "vendor/v.txt",
+            "sub/inner.tmp",
+            "sub/deep.txt",
+        ] {
+            assert!(
+                rec_all.iter().any(|(p, _)| p == path),
+                "recursive missing {path}: {rec_all:?}"
+            );
+        }
+
+        let direct_skip = list_dir(&root, "", false, &ignored, true).unwrap();
+        let rec_skip = list_dir(&root, "", true, &ignored, true).unwrap();
+        assert_eq!(
+            direct_skip,
+            vec![("kept.txt".to_string(), false), ("sub".to_string(), true),]
+        );
+        assert!(rec_skip.iter().any(|(p, _)| p == "sub/deep.txt"));
+        for (path, _) in &rec_skip {
+            assert_ne!(path, ".hidden.txt");
+            assert_ne!(path, "ignored.txt");
+            assert_ne!(path, ".gitignore");
+            assert!(!path.contains("node_modules"));
+            assert!(!path.contains("vendor"));
+            assert!(!path.contains("inner.tmp"));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
