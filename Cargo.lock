@@ -94,6 +94,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "globset",
+ "ignore",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -284,20 +298,6 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
-]
-
-[[package]]
-name = "serena-rs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "globset",
- "ignore",
- "regex",
- "serde",
- "serde_json",
- "serde_yaml",
- "tokio",
 ]
 
 [[package]]

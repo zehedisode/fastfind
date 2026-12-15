@@ -90,10 +90,12 @@ pub struct Project {
 }
 
 fn serena_home() -> Result<PathBuf> {
-    if let Ok(h) = env::var("SERENA_HOME")
-        && !h.trim().is_empty()
-    {
-        return Ok(PathBuf::from(h));
+    for key in ["GLYPH_HOME", "SERENA_HOME"] {
+        if let Ok(h) = env::var(key)
+            && !h.trim().is_empty()
+        {
+            return Ok(PathBuf::from(h));
+        }
     }
     let home = env::var("HOME").map_err(|_| anyhow!("HOME environment variable is not set"))?;
     Ok(PathBuf::from(home).join(".serena"))

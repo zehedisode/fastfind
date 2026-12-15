@@ -1,9 +1,9 @@
 [package]
-name = "serena-rs"
+name = "glyph"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Fast, single-binary semantic code toolkit over LSP (MCP server)"
+description = "Glyph: fast, single-binary semantic code toolkit over LSP (MCP server)"
 readme = "README.md"
 license = "MIT"
 

@@ -54,11 +54,11 @@ async fn handle_request(
             let protocol =
                 negotiate_protocol_version(params.get("protocolVersion").and_then(|v| v.as_str()))
                     .to_string();
-            let instructions = "Serena-rs is a semantic code toolkit backed by language servers (LSP). Prefer symbolic tools over reading whole files: call onboarding if the project has no memories, use get_symbols_overview and find_symbol to understand code, find_referencing_symbols before edits, and replace_symbol_body / insert_after_symbol / insert_before_symbol / rename_symbol for symbol-level edits. Use read_memory/write_memory for durable project knowledge. Line numbers are 0-based; name paths use '/' (e.g. Class/method); relative_path is relative to the project root.";
+            let instructions = "Glyph is a semantic code toolkit backed by language servers (LSP). Prefer symbolic tools over reading whole files: call onboarding if the project has no memories, use get_symbols_overview and find_symbol to understand code, find_referencing_symbols before edits, and replace_symbol_body / insert_after_symbol / insert_before_symbol / rename_symbol for symbol-level edits. Use read_memory/write_memory for durable project knowledge. Line numbers are 0-based; name paths use '/' (e.g. Class/method); relative_path is relative to the project root.";
             let result = json!({
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": "serena-rs", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "glyph", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": instructions
             });
             send(&writer, &response(id, result)).await;
@@ -83,7 +83,7 @@ async fn handle_request(
                 .unwrap_or_else(|| json!({}));
             let result = if name == "activate_project" && engine.is_shared() {
                 Err(anyhow::anyhow!(
-                    "activate_project is disabled while sharing a daemon across sessions; start serena-rs for the target project or set SERENA_RS_NO_DAEMON=1"
+                    "activate_project is disabled while sharing a daemon across sessions; start glyph for the target project or set GLYPH_NO_DAEMON=1"
                 ))
             } else {
                 tools::call_tool(&engine, &name, &args).await
@@ -205,7 +205,7 @@ where
         if let Err(e) = res
             && !e.is_cancelled()
         {
-            eprintln!("serena-rs: request task failed: {e}");
+            eprintln!("glyph: request task failed: {e}");
         }
     }
     loop_result

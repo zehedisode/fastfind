@@ -20,20 +20,21 @@ use crate::mcp;
 
 const DEFAULT_IDLE_SECS: u64 = 900;
 const DAEMON_ENV_KEYS: &[&str] = &[
+    "GLYPH_HOME",
     "SERENA_HOME",
-    "SERENA_RS_CACHE_DIR",
-    "SERENA_RS_NO_WARMUP",
-    "SERENA_RS_RUST_BIN",
-    "SERENA_RS_TYPESCRIPT_BIN",
-    "SERENA_RS_PYTHON_BIN",
-    "SERENA_RS_GO_BIN",
-    "SERENA_RS_CPP_BIN",
-    "SERENA_RS_RUBY_BIN",
-    "SERENA_RS_BASH_BIN",
+    "GLYPH_CACHE_DIR",
+    "GLYPH_NO_WARMUP",
+    "GLYPH_RUST_BIN",
+    "GLYPH_TYPESCRIPT_BIN",
+    "GLYPH_PYTHON_BIN",
+    "GLYPH_GO_BIN",
+    "GLYPH_CPP_BIN",
+    "GLYPH_RUBY_BIN",
+    "GLYPH_BASH_BIN",
 ];
 
 fn daemon_disabled() -> bool {
-    std::env::var("SERENA_RS_NO_DAEMON").is_ok_and(|v| v == "1")
+    std::env::var("GLYPH_NO_DAEMON").is_ok_and(|v| v == "1")
 }
 
 fn current_uid() -> u32 {
@@ -44,9 +45,9 @@ fn current_uid() -> u32 {
 
 fn socket_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir).join("serena-rs")
+        PathBuf::from(dir).join("glyph")
     } else {
-        std::env::temp_dir().join(format!("serena-rs-{}", current_uid()))
+        std::env::temp_dir().join(format!("glyph-{}", current_uid()))
     }
 }
 
@@ -232,7 +233,7 @@ async fn run_daemon(root: &Path, socket: &Path) -> Result<()> {
     let _ = fs::set_permissions(socket, fs::Permissions::from_mode(0o600));
     engine.warm_up().await;
 
-    let idle_secs = std::env::var("SERENA_RS_DAEMON_IDLE_SECS")
+    let idle_secs = std::env::var("GLYPH_DAEMON_IDLE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)

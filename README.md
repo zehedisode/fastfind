@@ -1,6 +1,6 @@
-![serena-rs](assets/banner.svg)
+![glyph](assets/banner.svg)
 
-# serena-rs
+# glyph
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange?logo=rust&logoColor=white)
@@ -24,7 +24,7 @@ Satır numaraları 0 tabanlıdır; semboller `Sinif/metot` biçiminde `/` ayraç
 
 Rust projesi (20 `.rs` dosyası), aynı makinede orijinal Serena 2.1.0 ile 3 tekrarlı medyan:
 
-| Senaryo | serena-rs | Serena 2.1.0 |
+| Senaryo | glyph | Serena 2.1.0 |
 |---|---:|---:|
 | Süreç + initialize + tools/list | 4 ms | 988 ms |
 | Sıcak `get_symbols_overview` | 0,3 ms | 101 ms |
@@ -40,24 +40,24 @@ Soğuk ilk çağrı her iki tarafta da dil sunucusunun ilk yüklenmesini bekledi
 ## Kurulum
 
 ```bash
-git clone https://github.com/zehedisode/serena-rs.git
-cd serena-rs
+git clone https://github.com/zehedisode/glyph.git
+cd glyph
 cargo build --release
 ```
 
-Binary: `target/release/serena-rs`. Rust 1.88 veya üzeri gerekir.
+Binary: `target/release/glyph`. Rust 1.88 veya üzeri gerekir.
 
-Dil sunucuları binary'ye gömülü değildir; kullanacağınız dilin sunucusunu PATH'e kurun. Her sunucu için `SERENA_RS_<ANAHTAR>_BIN` ortam değişkeniyle tam yol da verilebilir.
+Dil sunucuları binary'ye gömülü değildir; kullanacağınız dilin sunucusunu PATH'e kurun. Her sunucu için `GLYPH_<ANAHTAR>_BIN` ortam değişkeniyle tam yol da verilebilir.
 
 | Dil | Sunucu (PATH'te aranır) | Kurulum örneği | Ortam değişkeni |
 | --- | --- | --- | --- |
-| Rust | `rust-analyzer` | `rustup component add rust-analyzer` | `SERENA_RS_RUST_BIN` |
-| TypeScript / JavaScript | `typescript-language-server` | `npm install -g typescript typescript-language-server` | `SERENA_RS_TYPESCRIPT_BIN` |
-| Python | `jedi-language-server`, `basedpyright-langserver` veya `pyright-langserver` | `pip install jedi-language-server` | `SERENA_RS_PYTHON_BIN` |
-| Go | `gopls` | `go install golang.org/x/tools/gopls@latest` | `SERENA_RS_GO_BIN` |
-| C / C++ | `clangd` | `apt install clangd` | `SERENA_RS_CPP_BIN` |
-| Ruby | `ruby-lsp` veya `solargraph` | `gem install ruby-lsp` | `SERENA_RS_RUBY_BIN` |
-| Bash | `bash-language-server` | `npm install -g bash-language-server` | `SERENA_RS_BASH_BIN` |
+| Rust | `rust-analyzer` | `rustup component add rust-analyzer` | `GLYPH_RUST_BIN` |
+| TypeScript / JavaScript | `typescript-language-server` | `npm install -g typescript typescript-language-server` | `GLYPH_TYPESCRIPT_BIN` |
+| Python | `jedi-language-server`, `basedpyright-langserver` veya `pyright-langserver` | `pip install jedi-language-server` | `GLYPH_PYTHON_BIN` |
+| Go | `gopls` | `go install golang.org/x/tools/gopls@latest` | `GLYPH_GO_BIN` |
+| C / C++ | `clangd` | `apt install clangd` | `GLYPH_CPP_BIN` |
+| Ruby | `ruby-lsp` veya `solargraph` | `gem install ruby-lsp` | `GLYPH_RUBY_BIN` |
+| Bash | `bash-language-server` | `npm install -g bash-language-server` | `GLYPH_BASH_BIN` |
 
 Java desteği yoktur.
 
@@ -66,15 +66,15 @@ Java desteği yoktur.
 ```json
 {
   "mcpServers": {
-    "serena": {
-      "command": "/tam/yol/serena-rs",
+    "glyph": {
+      "command": "/tam/yol/glyph",
       "args": ["start-mcp-server", "--project", "/tam/yol/proje"]
     }
   }
 }
 ```
 
-`--project-from-cwd` geçerli dizini kullanır; `-p` / `--project=` da kabul edilir. Sunucu stdio üzerinden satır başına bir JSON-RPC mesajı konuşur. Hata ayıklama için `SERENA_RS_LOG=1` dil sunucusu stderr'ini sunucunun stderr'ine aktarır.
+`--project-from-cwd` geçerli dizini kullanır; `-p` / `--project=` da kabul edilir. Sunucu stdio üzerinden satır başına bir JSON-RPC mesajı konuşur. Hata ayıklama için `GLYPH_LOG=1` dil sunucusu stderr'ini sunucunun stderr'ine aktarır.
 
 ## Araçlar (30)
 
@@ -91,7 +91,7 @@ Java desteği yoktur.
 
 ```mermaid
 flowchart LR
-    A[MCP istemcisi] -->|stdio JSON-RPC| B(serena-rs proxy)
+    A[MCP istemcisi] -->|stdio JSON-RPC| B(glyph proxy)
     B -->|Unix soketi| D[Proje daemon'u]
     D --> E[Engine + araçlar]
     E --> F[Kalıcı sembol hafızası]
@@ -101,12 +101,12 @@ flowchart LR
     G --> J[diğer dil sunucuları]
 ```
 
-- **Proxy + daemon:** İlk MCP oturumu proje başına arka planda tek bir daemon başlatır; sonraki oturumlar aynı sıcak daemon'a bağlanır. `SERENA_RS_NO_DAEMON=1` ile eski her-süreç-kendi-sunucusu moduna dönülür.
-- **Daemon güvenliği:** Soket `$XDG_RUNTIME_DIR/serena-rs/` (yoksa `/tmp/serena-rs-<uid>/`) altında yalnız kullanıcıya ait 0700 dizinde ve 0600 soketle tutulur. Son istemci ayrıldıktan sonra varsayılan 900 saniye boşta kalınca kapanır.
-- **Hafıza:** Semboller `SERENA_RS_CACHE_DIR` (yoksa `$XDG_CACHE_HOME/serena-rs` veya `~/.cache/serena-rs`) altında proje başına saklanır. Dizin 0700, dosyalar 0600 izinlidir; symlink kaçışları reddedilir; 32 MiB üstü hafızalar yazılmaz.
+- **Proxy + daemon:** İlk MCP oturumu proje başına arka planda tek bir daemon başlatır; sonraki oturumlar aynı sıcak daemon'a bağlanır. `GLYPH_NO_DAEMON=1` ile eski her-süreç-kendi-sunucusu moduna dönülür.
+- **Daemon güvenliği:** Soket `$XDG_RUNTIME_DIR/glyph/` (yoksa `/tmp/glyph-<uid>/`) altında yalnız kullanıcıya ait 0700 dizinde ve 0600 soketle tutulur. Son istemci ayrıldıktan sonra varsayılan 900 saniye boşta kalınca kapanır.
+- **Hafıza:** Semboller `GLYPH_CACHE_DIR` (yoksa `$XDG_CACHE_HOME/glyph` veya `~/.cache/glyph`) altında proje başına saklanır. Dizin 0700, dosyalar 0600 izinlidir; symlink kaçışları reddedilir; 32 MiB üstü hafızalar yazılmaz.
 - **Arka plan ısıtma:** MCP `initialize` sonrası proje türüne uygun dil sunucusu başlatılır; hazır olunca 400 dosyaya kadar projelerde semboller önceden çekilir.
 
-Paylaşılan daemon'da `activate_project` birden çok oturumu etkilememesi için kapalıdır; proje değiştirmek için hedef projeyle doğrudan başlatın veya `SERENA_RS_NO_DAEMON=1` kullanın. Proje ayarları (`.serena/project.yml` vb.) veya ilgili ortam değişkenleri değişince yeni oturumlar otomatik yeni daemon başlatır. Kalıcı daemon yalnız Unix/Linux/macOS'ta çalışır; Windows'ta doğrudan yerel mod kullanılır.
+Paylaşılan daemon'da `activate_project` birden çok oturumu etkilememesi için kapalıdır; proje değiştirmek için hedef projeyle doğrudan başlatın veya `GLYPH_NO_DAEMON=1` kullanın. Proje ayarları (`.serena/project.yml` vb.) veya ilgili ortam değişkenleri değişince yeni oturumlar otomatik yeni daemon başlatır. Kalıcı daemon yalnız Unix/Linux/macOS'ta çalışır; Windows'ta doğrudan yerel mod kullanılır.
 
 ## Proje ayarları ve bellekler
 
@@ -115,19 +115,19 @@ Paylaşılan daemon'da `activate_project` birden çok oturumu etkilememesi için
 - `project_name`, `language_servers` (ör. `rust`, `rust_analyzer`, `typescript`, `python`, `go`, `cpp`, `clangd`, `ruby`, `bash`), `ignored_paths`, `excluded_tools`, `read_only`, `line_ending`, `initial_prompt`
 - `read_only_memory_patterns`, `ignored_memory_patterns`
 
-Proje bellekleri `.serena/memories/` altında `.md` dosyaları olarak tutulur; isimler `konu/alt_konu` biçiminde alt klasörlenebilir. `global/` önekli bellekler `~/.serena/memories/global/` altında salt okunurdur (`SERENA_HOME` ile kök değiştirilebilir).
+Proje bellekleri `.serena/memories/` altında `.md` dosyaları olarak tutulur; isimler `konu/alt_konu` biçiminde alt klasörlenebilir. `global/` önekli bellekler `~/.serena/memories/global/` altında salt okunurdur (`GLYPH_HOME`, yoksa `SERENA_HOME` ile kök değiştirilebilir).
 
 ## Ortam değişkenleri
 
 | Değişken | Etki |
 | --- | --- |
-| `SERENA_RS_<DIL>_BIN` | İlgili dil sunucusunun tam yolu (`RUST`, `TYPESCRIPT`, `PYTHON`, `GO`, `CPP`, `RUBY`, `BASH`) |
-| `SERENA_RS_CACHE_DIR` | Kalıcı sembol hafızası dizini |
-| `SERENA_RS_NO_WARMUP=1` | Arka plan dil sunucusu başlatma ve ön yüklemeyi kapatır |
-| `SERENA_RS_NO_DAEMON=1` | Paylaşılan daemon yerine her süreç kendi sunucusunu kullanır |
-| `SERENA_RS_DAEMON_IDLE_SECS` | Daemon'un boşta kapanma süresi (varsayılan 900) |
-| `SERENA_RS_LOG=1` | Dil sunucusu stderr ve protokol günlüklerini açar |
-| `SERENA_HOME` | `.serena`/global bellek kökü (varsayılan `~/.serena`) |
+| `GLYPH_<DIL>_BIN` | İlgili dil sunucusunun tam yolu (`RUST`, `TYPESCRIPT`, `PYTHON`, `GO`, `CPP`, `RUBY`, `BASH`) |
+| `GLYPH_CACHE_DIR` | Kalıcı sembol hafızası dizini |
+| `GLYPH_NO_WARMUP=1` | Arka plan dil sunucusu başlatma ve ön yüklemeyi kapatır |
+| `GLYPH_NO_DAEMON=1` | Paylaşılan daemon yerine her süreç kendi sunucusunu kullanır |
+| `GLYPH_DAEMON_IDLE_SECS` | Daemon'un boşta kapanma süresi (varsayılan 900) |
+| `GLYPH_LOG=1` | Dil sunucusu stderr ve protokol günlüklerini açar |
+| `GLYPH_HOME` | `.serena`/global bellek kökü (varsayılan `~/.serena`; `SERENA_HOME` da kabul edilir) |
 
 ## Test ve geliştirme
 
@@ -144,11 +144,11 @@ python3 scripts/rust_smoke_test.py     # Rust workspace
 python3 scripts/daemon_smoke_test.py   # Kalıcı daemon (Unix, rust-analyzer)
 
 # Sunucular PATH'te değilse:
-SERENA_RS_TYPESCRIPT_BIN=/tam/yol/typescript-language-server python3 scripts/smoke_test.py
-SERENA_RS_RUST_BIN=/tam/yol/rust-analyzer python3 scripts/rust_smoke_test.py
+GLYPH_TYPESCRIPT_BIN=/tam/yol/typescript-language-server python3 scripts/smoke_test.py
+GLYPH_RUST_BIN=/tam/yol/rust-analyzer python3 scripts/rust_smoke_test.py
 ```
 
-Duman testleri geçici proje üretir, `target/debug/serena-rs` (veya `SERENA_RS_BIN`) binary'sini MCP stdio ile başlatır ve `cargo test` süresini şişirmemek için ayrı çalışır.
+Duman testleri geçici proje üretir, `target/debug/glyph` (veya `GLYPH_BIN`) binary'sini MCP stdio ile başlatır ve `cargo test` süresini şişirmemek için ayrı çalışır.
 
 ### Proje yapısı
 

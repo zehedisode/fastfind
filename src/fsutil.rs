@@ -1,4 +1,4 @@
-//! Filesystem helpers for the serena-rs toolkit: root-scoped path resolution,
+//! Filesystem helpers for the glyph toolkit: root-scoped path resolution,
 //! ignore-aware project walking, fnmatch/glob matching, directory listing and
 //! regex-based pattern search. Mirrors the Serena (Python) tool semantics.
 

@@ -76,7 +76,7 @@ fn file_stamp(path: &Path) -> (u128, u64) {
 }
 
 fn cache_base_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("SERENA_RS_CACHE_DIR")
+    if let Some(d) = std::env::var_os("GLYPH_CACHE_DIR")
         && !d.is_empty()
     {
         return Some(PathBuf::from(d));
@@ -84,11 +84,11 @@ fn cache_base_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("XDG_CACHE_HOME")
         && !d.is_empty()
     {
-        return Some(PathBuf::from(d).join("serena-rs"));
+        return Some(PathBuf::from(d).join("glyph"));
     }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".cache/serena-rs"))
+        .map(|h| PathBuf::from(h).join(".cache/glyph"))
 }
 
 #[cfg(unix)]
@@ -597,9 +597,9 @@ fn detect_primary_language(project: &Project, fams: &[String]) -> Option<&'stati
 }
 
 /// Dil sunucusunu arka planda başlat; MCP yanıtlarını bekletmez.
-/// `SERENA_RS_NO_WARMUP=1` ile kapatılabilir.
+/// `GLYPH_NO_WARMUP=1` ile kapatılabilir.
 fn spawn_language_warmup(state: Arc<ProjectState>) {
-    if std::env::var("SERENA_RS_NO_WARMUP").is_ok_and(|v| v == "1") {
+    if std::env::var("GLYPH_NO_WARMUP").is_ok_and(|v| v == "1") {
         return;
     }
     let fams = active_families(&state.project);
@@ -1240,7 +1240,7 @@ impl Engine {
         let mut out = String::new();
         out.push_str("Current configuration:\n");
         out.push_str(&format!(
-            "Serena version: {} (serena-rs)\n",
+            "Glyph version: {} (glyph)\n",
             env!("CARGO_PKG_VERSION")
         ));
         out.push_str(&format!(
@@ -1306,7 +1306,7 @@ impl Engine {
         let st = self.current().await;
         let p = &st.project;
         format!(
-            "<serena>\n# Serena Instructions Manual (serena-rs)\n\nYou are connected to the Serena MCP server, a semantic code toolkit backed by language servers.\n\n<session>{sid}</session>\n<active-project>{name} ({root})</active-project>\n\nCore workflow:\n- If the project has no memories yet, call onboarding before starting substantial work.\n- Read relevant memories (list_memories / read_memory) early; write durable project knowledge with write_memory when you learn something useful.\n- Understand code via symbols before reading whole files: get_symbols_overview for a file, find_symbol for symbols anywhere in the project (use relative_path to narrow the search, include_body only when you need the source).\n- Before editing a symbol, locate it with find_symbol and inspect references with find_referencing_symbols; prefer replace_symbol_body / insert_after_symbol / insert_before_symbol / rename_symbol over raw text replacement.\n- Use search_for_pattern for text/regex searches and find_file / list_dir to navigate files.\n- All line numbers are 0-based, matching LSP. Symbol names are addressed by name paths within a file, e.g. MyClass/my_method (separator '/').\n- relative_path arguments are relative to the project root. Do not use absolute paths.\n- Use max_answer_chars to request shorter outputs when results are large.\n\nTools are listed in the tools list with their parameters. Prefer symbolic operations whenever possible.\n</serena>",
+            "<glyph>\n# Glyph Instructions Manual (glyph)\n\nYou are connected to the Glyph MCP server, a semantic code toolkit backed by language servers.\n\n<session>{sid}</session>\n<active-project>{name} ({root})</active-project>\n\nCore workflow:\n- If the project has no memories yet, call onboarding before starting substantial work.\n- Read relevant memories (list_memories / read_memory) early; write durable project knowledge with write_memory when you learn something useful.\n- Understand code via symbols before reading whole files: get_symbols_overview for a file, find_symbol for symbols anywhere in the project (use relative_path to narrow the search, include_body only when you need the source).\n- Before editing a symbol, locate it with find_symbol and inspect references with find_referencing_symbols; prefer replace_symbol_body / insert_after_symbol / insert_before_symbol / rename_symbol over raw text replacement.\n- Use search_for_pattern for text/regex searches and find_file / list_dir to navigate files.\n- All line numbers are 0-based, matching LSP. Symbol names are addressed by name paths within a file, e.g. MyClass/my_method (separator '/').\n- relative_path arguments are relative to the project root. Do not use absolute paths.\n- Use max_answer_chars to request shorter outputs when results are large.\n\nTools are listed in the tools list with their parameters. Prefer symbolic operations whenever possible.\n</glyph>",
             sid = self.session_id,
             name = p.name(),
             root = p.root.display()
@@ -3478,9 +3478,9 @@ mod tests {
         }
 
         fn at(dir: PathBuf) -> Self {
-            let prev = std::env::var_os("SERENA_RS_CACHE_DIR");
+            let prev = std::env::var_os("GLYPH_CACHE_DIR");
             unsafe {
-                std::env::set_var("SERENA_RS_CACHE_DIR", &dir);
+                std::env::set_var("GLYPH_CACHE_DIR", &dir);
             }
             CacheEnvGuard { prev, dir }
         }
@@ -3489,8 +3489,8 @@ mod tests {
     impl Drop for CacheEnvGuard {
         fn drop(&mut self) {
             match &self.prev {
-                Some(v) => unsafe { std::env::set_var("SERENA_RS_CACHE_DIR", v) },
-                None => unsafe { std::env::remove_var("SERENA_RS_CACHE_DIR") },
+                Some(v) => unsafe { std::env::set_var("GLYPH_CACHE_DIR", v) },
+                None => unsafe { std::env::remove_var("GLYPH_CACHE_DIR") },
             }
         }
     }

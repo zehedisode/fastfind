@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""serena-rs kalıcı daemon duman testi (stdlib only, Linux/Unix).
+"""glyph kalıcı daemon duman testi (stdlib only, Linux/Unix).
 
 Aynı proje için iki ayrı MCP oturumunun tek daemon'u paylaştığını,
 activate_project'in paylaşılan modda kapalı olduğunu ve boşta kalınca
@@ -19,16 +19,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMEOUT = float(os.environ.get("SERENA_RS_SMOKE_TIMEOUT", "60"))
+TIMEOUT = float(os.environ.get("GLYPH_SMOKE_TIMEOUT", "60"))
 
 
 def find_binary():
-    env = os.environ.get("SERENA_RS_BIN")
+    env = os.environ.get("GLYPH_BIN")
     if env and Path(env).is_file():
         return env
     for candidate in (
-        ROOT / "target" / "release" / "serena-rs",
-        ROOT / "target" / "debug" / "serena-rs",
+        ROOT / "target" / "release" / "glyph",
+        ROOT / "target" / "debug" / "glyph",
     ):
         if candidate.is_file():
             return str(candidate)
@@ -36,7 +36,7 @@ def find_binary():
 
 
 def find_rust_analyzer():
-    env = os.environ.get("SERENA_RS_RUST_BIN")
+    env = os.environ.get("GLYPH_RUST_BIN")
     if env and Path(env).is_file():
         return env
     found = shutil.which("rust-analyzer")
@@ -169,7 +169,7 @@ def main():
         return 0
     binary = find_binary()
     if not binary:
-        print("SKIP serena-rs binary bulunamadı (önce cargo build)")
+        print("SKIP glyph binary bulunamadı (önce cargo build)")
         return 0
     rust_analyzer = find_rust_analyzer()
     if not rust_analyzer:
@@ -187,10 +187,10 @@ def main():
         "pub fn hello_world() -> i32 {\n    1\n}\n\nfn main() {\n    let _ = hello_world();\n}\n",
         encoding="utf-8",
     )
-    env = {k: v for k, v in os.environ.items() if k != "SERENA_RS_NO_DAEMON"}
-    env["SERENA_RS_RUST_BIN"] = rust_analyzer
-    env["SERENA_RS_CACHE_DIR"] = str(tmp / "cache")
-    env["SERENA_RS_DAEMON_IDLE_SECS"] = "2"
+    env = {k: v for k, v in os.environ.items() if k != "GLYPH_NO_DAEMON"}
+    env["GLYPH_RUST_BIN"] = rust_analyzer
+    env["GLYPH_CACHE_DIR"] = str(tmp / "cache")
+    env["GLYPH_DAEMON_IDLE_SECS"] = "2"
 
     passed = 0
     failures = []
