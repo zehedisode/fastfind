@@ -6,8 +6,7 @@ use anyhow::{Context, Result, bail};
 use globset::GlobMatcher;
 use ignore::WalkBuilder;
 use regex::Regex;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Yeni `FASTFIND_*` değişkenini okur; tanımlı değilse eski `GLYPH_*` adına düşer.
@@ -677,6 +676,18 @@ pub fn search_pattern(
     }
     src.push_str(pattern);
     let re = Regex::new(&src).with_context(|| format!("invalid regex: {pattern}"))?;
+    // Line mode scans the whole file once with a (?m) variant of the same
+    // pattern (see search_lines); multiline mode uses `re` directly.
+    // \A / \z anchor at the haystack ends, which differ between a whole
+    // file and a single line, so those patterns always use the per-line scan.
+    let re_whole = if opts.multiline || src.contains("\\A") || src.contains("\\z") {
+        None
+    } else {
+        Some(
+            Regex::new(&format!("(?m){src}"))
+                .with_context(|| format!("invalid regex: {pattern}"))?,
+        )
+    };
 
     let rel_path = opts.relative_path.map(str::trim).unwrap_or("");
     let start = resolve_within_root(root, rel_path)?;
@@ -728,7 +739,7 @@ pub fn search_pattern(
         if opts.multiline {
             search_multiline(&re, rel, path, opts)
         } else {
-            search_lines(&re, rel, path, opts)
+            search_lines(&re, re_whole.as_ref(), rel, path, opts)
         }
     };
 
@@ -773,26 +784,100 @@ pub fn search_pattern(
     Ok(hits)
 }
 
-/// Read all lines (invalid UTF-8 => skip the file) and run the regex per line.
-fn search_lines(re: &Regex, rel: &str, path: &Path, opts: &SearchOpts) -> Vec<SearchHit> {
-    let file = match File::open(path) {
-        Ok(f) => f,
+/// Read the whole file (invalid UTF-8 => skip the file) and search in line
+/// mode. Fast path: one (?m) regex scan over the whole text (a single DFA
+/// pass instead of one regex call per line), mapping match offsets back to
+/// lines. This is equivalent to per-line matching only while the text has
+/// no '\r' (per-line matching strips it, which would change $ semantics on
+/// CRLF files) and no match spans lines; otherwise we fall back to the
+/// exact per-line scan in search_lines_fallback.
+fn search_lines(
+    re: &Regex,
+    re_whole: Option<&Regex>,
+    rel: &str,
+    path: &Path,
+    opts: &SearchOpts,
+) -> Vec<SearchHit> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
         Err(_) => return Vec::new(),
     };
-    let mut lines: Vec<String> = Vec::new();
-    let mut readable = true;
-    for line in BufReader::new(file).lines() {
-        match line {
-            Ok(l) => lines.push(l),
-            Err(_) => {
-                readable = false;
-                break;
-            }
+    let Some(re_whole) = re_whole else {
+        return search_lines_fallback(re, rel, &text, opts);
+    };
+    if text.is_empty() || text.contains('\r') {
+        return search_lines_fallback(re, rel, &text, opts);
+    }
+
+    // Byte offset where each line starts (mirrors search_multiline).
+    let bytes = text.as_bytes();
+    let mut starts: Vec<usize> = vec![0];
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\n' {
+            starts.push(i + 1);
         }
     }
-    if !readable {
-        return Vec::new();
+    let mut lines: Vec<&str> = Vec::with_capacity(starts.len());
+    for k in 0..starts.len() {
+        let s = starts[k];
+        let e = if k + 1 < starts.len() {
+            starts[k + 1] - 1 // drop the '\n' separator (no '\r' on this path)
+        } else {
+            text.len()
+        };
+        lines.push(&text[s..e]);
     }
+    // A trailing newline creates a phantom empty last line; drop it.
+    if bytes.last() == Some(&b'\n') {
+        lines.pop();
+        starts.pop();
+    }
+    let line_of = |off: usize| -> usize {
+        match starts.binary_search(&off) {
+            Ok(k) => k,
+            Err(k) => k - 1,
+        }
+    };
+
+    let before = opts.context_lines_before;
+    let after = opts.context_lines_after;
+    let mut hits = Vec::new();
+    let mut last_start_line: Option<usize> = None;
+    for m in re_whole.find_iter(&text) {
+        if m.as_str().contains('\n') {
+            // A match spanning lines can never occur in per-line mode;
+            // redo this file the exact way.
+            return search_lines_fallback(re, rel, &text, opts);
+        }
+        if m.start() == text.len() && bytes.last() == Some(&b'\n') {
+            continue; // match on the phantom line after a trailing newline
+        }
+        let start_line = line_of(m.start());
+        if start_line >= lines.len() || last_start_line == Some(start_line) {
+            continue; // phantom line past EOF, or same-line duplicate
+        }
+        last_start_line = Some(start_line);
+        let ctx_start = start_line.saturating_sub(before);
+        let ctx_end = (start_line + after + 1).min(lines.len());
+        hits.push(SearchHit {
+            path: rel.to_string(),
+            line: start_line,
+            matched_lines: vec![lines[start_line].to_string()],
+            context_before: (ctx_start..start_line)
+                .map(|n| (n, lines[n].to_string()))
+                .collect(),
+            context_after: ((start_line + 1)..ctx_end)
+                .map(|n| (n, lines[n].to_string()))
+                .collect(),
+        });
+    }
+    hits
+}
+
+/// Exact per-line scan (used for CRLF files and spanning matches). Lines are
+/// &str slices, so lines are only allocated for actual hits.
+fn search_lines_fallback(re: &Regex, rel: &str, text: &str, opts: &SearchOpts) -> Vec<SearchHit> {
+    let lines: Vec<&str> = text.lines().collect();
 
     let before = opts.context_lines_before;
     let after = opts.context_lines_after;
@@ -806,9 +891,11 @@ fn search_lines(re: &Regex, rel: &str, path: &Path, opts: &SearchOpts) -> Vec<Se
         hits.push(SearchHit {
             path: rel.to_string(),
             line: i,
-            matched_lines: vec![line.clone()],
-            context_before: (ctx_start..i).map(|n| (n, lines[n].clone())).collect(),
-            context_after: ((i + 1)..ctx_end).map(|n| (n, lines[n].clone())).collect(),
+            matched_lines: vec![line.to_string()],
+            context_before: (ctx_start..i).map(|n| (n, lines[n].to_string())).collect(),
+            context_after: ((i + 1)..ctx_end)
+                .map(|n| (n, lines[n].to_string()))
+                .collect(),
         });
     }
     hits
@@ -1280,6 +1367,114 @@ mod tests {
 
         // Invalid regex is an error.
         assert!(search_pattern(&root, &no_ignored, "(unclosed", &opts).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_lines_crlf_no_trailing_newline_and_invalid_utf8() {
+        let root = temp_root("search-lines-edge");
+        // CRLF line endings, and the last line has no terminator.
+        write(&root, "src/crlf.txt", "alpha\r\nbeta\r\ngamma");
+        // A second line after a match that is invalid UTF-8: whole file skipped.
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/bad.txt"), b"beta\n\xff\xfeinvalid\n").unwrap();
+        write(&root, "src/empty-lines.txt", "one\n\nthree\n");
+
+        let no_ignored: Vec<String> = Vec::new();
+        let opts = SearchOpts::default();
+        let hits = search_pattern(&root, &no_ignored, "^beta$", &opts).unwrap();
+        assert_eq!(
+            hits,
+            vec![SearchHit {
+                path: "src/crlf.txt".into(),
+                line: 1,
+                matched_lines: vec!["beta".into()],
+                context_before: vec![],
+                context_after: vec![],
+            }]
+        );
+
+        // Final unterminated line is searchable.
+        let hits = search_pattern(&root, &no_ignored, "^gamma$", &opts).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 2);
+
+        // Blank middle line matches an empty pattern line.
+        let hits = search_pattern(&root, &no_ignored, "^$", &opts).unwrap();
+        assert_eq!(
+            hits,
+            vec![SearchHit {
+                path: "src/empty-lines.txt".into(),
+                line: 1,
+                matched_lines: vec!["".into()],
+                context_before: vec![],
+                context_after: vec![],
+            }]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_line_mode_wholetext_equivalence() {
+        let root = temp_root("search-line-equiv");
+        write(&root, "src/a.txt", "alpha\nbeta\ngamma\n");
+        write(&root, "src/b.txt", "start a\nb end\nstartXYZend\n");
+        write(&root, "src/c.txt", "ab\n\ncd\n");
+        let no_ignored: Vec<String> = Vec::new();
+        let opts = SearchOpts::default();
+        let lines_of = |hits: &[SearchHit]| -> Vec<(String, usize)> {
+            hits.iter().map(|h| (h.path.clone(), h.line)).collect()
+        };
+
+        // Anchors behave per line on LF text.
+        let hits = search_pattern(&root, &no_ignored, "^beta$", &opts).unwrap();
+        assert_eq!(lines_of(&hits), vec![("src/a.txt".to_string(), 1)]);
+
+        // A pattern that can only match across lines finds nothing in line mode.
+        let hits = search_pattern(&root, &no_ignored, "a\\nb", &opts).unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+
+        // (?s) spanning match falls back to per-line: only the same-line hit.
+        let hits = search_pattern(&root, &no_ignored, "(?s)start.*end", &opts).unwrap();
+        assert_eq!(lines_of(&hits), vec![("src/b.txt".to_string(), 2)]);
+
+        // Empty pattern matches every line exactly once.
+        let hits = search_pattern(&root, &no_ignored, "", &opts).unwrap();
+        let c_hits: Vec<(String, usize)> = lines_of(&hits)
+            .into_iter()
+            .filter(|(p, _)| p == "src/c.txt")
+            .collect();
+        assert_eq!(
+            c_hits,
+            vec![
+                ("src/c.txt".to_string(), 0),
+                ("src/c.txt".to_string(), 1),
+                ("src/c.txt".to_string(), 2),
+            ]
+        );
+
+        // $ matches at each line end, not on the phantom line after the
+        // trailing newline.
+        let hits = search_pattern(&root, &no_ignored, "$", &opts).unwrap();
+        let c_hits: Vec<(String, usize)> = lines_of(&hits)
+            .into_iter()
+            .filter(|(p, _)| p == "src/c.txt")
+            .collect();
+        assert_eq!(
+            c_hits,
+            vec![
+                ("src/c.txt".to_string(), 0),
+                ("src/c.txt".to_string(), 1),
+                ("src/c.txt".to_string(), 2)
+            ]
+        );
+        // \A and \z are haystack anchors: per-line they pin to each line's
+        // start/end, so these patterns must not use the whole-text scan.
+        let hits = search_pattern(&root, &no_ignored, "\\Agamma", &opts).unwrap();
+        assert_eq!(lines_of(&hits), vec![("src/a.txt".to_string(), 2)]);
+        let hits = search_pattern(&root, &no_ignored, "alpha\\z", &opts).unwrap();
+        assert_eq!(lines_of(&hits), vec![("src/a.txt".to_string(), 0)]);
+
         fs::remove_dir_all(&root).unwrap();
     }
 
