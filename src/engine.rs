@@ -791,6 +791,25 @@ fn canonical_within_root(root: &Path, path: &Path) -> Option<PathBuf> {
     canon_path.starts_with(&canon_root).then_some(canon_path)
 }
 
+/// Döngü sürümü: kök kanonik yolu bir kez çözülür (None ise hiçbiri geçmez,
+/// tekil sürümle aynı), her farklı ham yol bir kez canonicalize edilir ve
+/// sonuç önbellekten döner (önceki yol konum başına iki canonicalize yapıyordu).
+fn canonical_within_root_cached(
+    canon_root: Option<&Path>,
+    cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+    path: &Path,
+) -> Option<PathBuf> {
+    let canon_root = canon_root?;
+    if let Some(cached) = cache.get(path) {
+        return cached.clone();
+    }
+    let canon = fs::canonicalize(path)
+        .ok()
+        .filter(|p| p.starts_with(canon_root));
+    cache.insert(path.to_path_buf(), canon.clone());
+    canon
+}
+
 /// Referans konumlarını dosyaya göre grupla (ilk görülen dosya sırası ve
 /// dosya-içi satır sırası korunur). Kök bir kez, her farklı dosya bir kez
 /// canonicalize edilir; tekrarlayan referanslar HashMap indeksiyle bulunur
@@ -2417,8 +2436,12 @@ impl Engine {
         let mut est_chars: usize = 1;
         let mut streamed: usize = 0;
         let mut over_limit = false;
+        let canon_root = fs::canonicalize(&p.root).ok();
+        let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         for (loc_path, loc_range) in locations {
-            let Some(loc_path) = canonical_within_root(&p.root, &loc_path) else {
+            let Some(loc_path) =
+                canonical_within_root_cached(canon_root.as_deref(), &mut canon_cache, &loc_path)
+            else {
                 continue;
             };
             let rel = p.rel(&loc_path);
@@ -2559,8 +2582,14 @@ impl Engine {
                     )
                     .await?;
                 let mut items = Vec::new();
+                let canon_root = fs::canonicalize(&p.root).ok();
+                let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
                 for (path, rng) in normalize_locations(&locs_raw) {
-                    let Some(path) = canonical_within_root(&p.root, &path) else {
+                    let Some(path) = canonical_within_root_cached(
+                        canon_root.as_deref(),
+                        &mut canon_cache,
+                        &path,
+                    ) else {
                         continue;
                     };
                     let nodes = st.document_symbols_file(&path).await.unwrap_or_default();
@@ -2598,6 +2627,8 @@ impl Engine {
         let mut streamed: usize = 0;
         let mut over_limit = false;
         let mut count: usize = 0;
+        let canon_root = fs::canonicalize(&p.root).ok();
+        let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         for item in feed {
             let Some(uri) = item.get("uri").and_then(|u| u.as_str()) else {
                 continue;
@@ -2605,7 +2636,9 @@ impl Engine {
             let Some(path) = edits::uri_to_path(uri) else {
                 continue;
             };
-            let Some(path) = canonical_within_root(&p.root, &path) else {
+            let Some(path) =
+                canonical_within_root_cached(canon_root.as_deref(), &mut canon_cache, &path)
+            else {
                 continue;
             };
             let rel = p.rel(&path);
@@ -4240,6 +4273,53 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             assert!(canonical_within_root(&root, &link).is_none());
         }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn canonical_within_root_cached_matches_single_and_caches() {
+        let base = test_temp_dir("containcached");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let inside = root.join("ok.txt");
+        let inside2 = root.join("ok2.txt");
+        let outside = base.join("outside.txt");
+        fs::write(&inside, "x").unwrap();
+        fs::write(&inside2, "y").unwrap();
+        fs::write(&outside, "z").unwrap();
+        #[cfg(unix)]
+        let link = {
+            let l = root.join("link.txt");
+            std::os::unix::fs::symlink(&outside, &l).unwrap();
+            l
+        };
+        let missing = root.join("missing.txt");
+        let seq: Vec<PathBuf> = vec![
+            inside.clone(),
+            outside.clone(),
+            inside.clone(),
+            missing.clone(),
+            inside2.clone(),
+            root.join("../outside.txt"),
+        ];
+        #[cfg(unix)]
+        let seq: Vec<PathBuf> = seq
+            .into_iter()
+            .chain([link.clone(), inside.clone()])
+            .collect();
+        let canon_root = fs::canonicalize(&root).ok();
+        let mut cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        for path in &seq {
+            assert_eq!(
+                canonical_within_root_cached(canon_root.as_deref(), &mut cache, path),
+                canonical_within_root(&root, path),
+                "cached yol tekil yolla ayni olmali: {path:?}"
+            );
+        }
+        // Her farkli ham yol bir kez onbellekte; tekrarlar yeni girdi acmaz.
+        let distinct: std::collections::HashSet<&PathBuf> = seq.iter().collect();
+        assert_eq!(cache.len(), distinct.len());
+        assert!(canonical_within_root_cached(None, &mut cache, &inside).is_none());
         fs::remove_dir_all(&base).unwrap();
     }
 
