@@ -80,6 +80,7 @@ pub struct RefIndex {
     files: HashMap<u32, FileEntry>,
     path_to_id: HashMap<PathBuf, u32>,
     dir_stamps: DirStamps,
+    ignore_stamps: IgnoreStamps,
     next_id: u32,
     total_bytes: u64,
 }
@@ -131,6 +132,64 @@ pub(crate) fn file_stamps_parallel(paths: &[&Path]) -> Vec<Option<(u128, u64)>> 
     out
 }
 
+pub(super) type IgnoreStamps = Vec<(PathBuf, Option<(u128, u64)>)>;
+
+/// ignore kurallarini belirleyen dosyalarin damgalari. Dizin damgasi
+/// dosya icerik duzenlemesinde degismez; bu yuzden .gitignore/.ignore
+/// (izlenen dizinlerde var olanlar, atalarda ve standart global
+/// konumlardaki sabit adaylar), .git/info/exclude izlenir. Sabit
+/// adaylar yokken de saklanir ki sonradan olusmalari yakalansin;
+/// izlenen dizinlerde olusma dizin mtime'i ile zaten yakalanir.
+pub(super) fn ignore_file_stamps(root: &Path, dirs: &DirStamps) -> IgnoreStamps {
+    let mut out: IgnoreStamps = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let push_existing = |p: PathBuf, out: &mut IgnoreStamps, seen: &mut HashSet<PathBuf>| {
+        if seen.insert(p.clone())
+            && let Some(s) = file_stamp(&p)
+        {
+            out.push((p, Some(s)));
+        }
+    };
+    let push_always = |p: PathBuf, out: &mut IgnoreStamps, seen: &mut HashSet<PathBuf>| {
+        if seen.insert(p.clone()) {
+            let s = file_stamp(&p);
+            out.push((p, s));
+        }
+    };
+    for d in dirs.keys() {
+        push_existing(d.join(".gitignore"), &mut out, &mut seen);
+        push_existing(d.join(".ignore"), &mut out, &mut seen);
+    }
+    for a in root.ancestors().skip(1) {
+        push_always(a.join(".gitignore"), &mut out, &mut seen);
+        push_always(a.join(".ignore"), &mut out, &mut seen);
+    }
+    push_always(
+        root.join(".git").join("info").join("exclude"),
+        &mut out,
+        &mut seen,
+    );
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        push_always(
+            PathBuf::from(x).join("git").join("ignore"),
+            &mut out,
+            &mut seen,
+        );
+    }
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        push_always(
+            PathBuf::from(h).join(".config").join("git").join("ignore"),
+            &mut out,
+            &mut seen,
+        );
+    }
+    out
+}
+
+pub(super) fn ignore_stamps_match(stamps: &IgnoreStamps) -> bool {
+    stamps.iter().all(|(p, s)| &file_stamp(p) == s)
+}
+
 pub(super) fn dir_stamp(path: &Path) -> Option<(u128, u64)> {
     let md = fs::metadata(path).ok()?;
     if !md.is_dir() {
@@ -149,7 +208,7 @@ pub(super) fn walk_files_and_dirs(
     root: &Path,
     ignored: &[String],
     extensions: &[String],
-) -> Result<(Vec<PathBuf>, DirStamps)> {
+) -> Result<(Vec<PathBuf>, DirStamps, IgnoreStamps)> {
     let ignore_matcher = IgnoreMatcher::new(ignored);
     let ext_set: HashSet<String> = extensions.iter().map(|e| e.to_ascii_lowercase()).collect();
     let root_b = root.to_path_buf();
@@ -195,7 +254,8 @@ pub(super) fn walk_files_and_dirs(
         }
     }
     files.sort();
-    Ok((files, dirs))
+    let ignore_stamps = ignore_file_stamps(root, &dirs);
+    Ok((files, dirs, ignore_stamps))
 }
 
 impl RefIndex {
@@ -204,6 +264,7 @@ impl RefIndex {
             files: HashMap::new(),
             path_to_id: HashMap::new(),
             dir_stamps: HashMap::new(),
+            ignore_stamps: Vec::new(),
             next_id: 1,
             total_bytes: 0,
         }
@@ -253,14 +314,16 @@ impl RefIndex {
         extensions: &[String],
     ) -> Result<()> {
         let dirs_dirty = self.dir_stamps.is_empty()
+            || !ignore_stamps_match(&self.ignore_stamps)
             || self
                 .dir_stamps
                 .iter()
                 .any(|(p, stamp)| dir_stamp(p).as_ref() != Some(stamp));
         let mut changed: Vec<(PathBuf, Option<u32>, u128, u64)> = Vec::new();
         if dirs_dirty {
-            let (files, dirs) = walk_files_and_dirs(root, ignored, extensions)?;
+            let (files, dirs, ignore_stamps) = walk_files_and_dirs(root, ignored, extensions)?;
             self.dir_stamps = dirs;
+            self.ignore_stamps = ignore_stamps;
             let current: HashSet<&Path> = files.iter().map(|p| p.as_path()).collect();
             let stale_ids: Vec<u32> = self
                 .files
@@ -1341,6 +1404,28 @@ mod tests {
             .unwrap();
         assert_eq!(idx.indexed_files(), 1);
         assert_eq!(idx.locations("alpha").len(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gitignore_content_edit_refreshes_index() {
+        // .gitignore icerik duzenlemesi dizin mtime'ini degistirmez;
+        // indeks yine de iki yonde de guncellenmeli.
+        let root = temp_dir("gitignore-edit");
+        fs::write(root.join("a.ts"), "const alpha = 1;\n").unwrap();
+        fs::write(root.join("b.ts"), "const alpha = 2;\n").unwrap();
+        fs::write(root.join(".gitignore"), "b.ts\n").unwrap();
+        let exts = vec!["ts".to_string()];
+        let mut idx = RefIndex::new();
+        idx.refresh(&root, &[], &exts).await.unwrap();
+        assert_eq!(idx.indexed_files(), 1);
+        fs::write(root.join(".gitignore"), "# nothing ignored\n").unwrap();
+        idx.refresh(&root, &[], &exts).await.unwrap();
+        assert_eq!(idx.indexed_files(), 2);
+        fs::write(root.join(".gitignore"), "a.ts\n").unwrap();
+        idx.refresh(&root, &[], &exts).await.unwrap();
+        assert_eq!(idx.indexed_files(), 1);
+        assert!(idx.locations("alpha")[0].0.ends_with("b.ts"));
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -83,6 +83,7 @@ struct LspSyncState {
     ptr: usize,
     files: HashMap<PathBuf, (u128, u64)>,
     dir_stamps: refs::DirStamps,
+    ignore_stamps: refs::IgnoreStamps,
 }
 
 fn add_symbol_counts(nodes: &[SymbolNode], counts: &mut HashMap<(String, u32), u32>, delta: i32) {
@@ -112,11 +113,14 @@ fn build_symbol_counts(cache: &HashMap<PathBuf, CacheEntry>) -> HashMap<(String,
     counts
 }
 
-/// Tüm-proje dosya listesi önbelleği: uzanti imzasi + dosyalar + dizin damgalari.
+/// Tüm-proje dosya listesi önbelleği: uzanti imzasi + dosyalar + dizin
+/// damgalari + ignore dosyasi damgalari (.gitignore icerik duzenlemesi
+/// dizin mtime'ini degistirmez).
 struct SymbolFilesCache {
     extensions: Vec<String>,
     files: Vec<PathBuf>,
     dir_stamps: Vec<(PathBuf, (u128, u64))>,
+    ignore_stamps: refs::IgnoreStamps,
 }
 
 pub struct ProjectState {
@@ -1032,26 +1036,32 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
             .unwrap_or_else(|e| e.into_inner());
         cache.as_ref().and_then(|c| {
             if c.extensions == exts {
-                Some((c.files.clone(), c.dir_stamps.clone()))
+                Some((
+                    c.files.clone(),
+                    c.dir_stamps.clone(),
+                    c.ignore_stamps.clone(),
+                ))
             } else {
                 None
             }
         })
     };
-    if let Some((files, dir_stamps)) = snapshot
+    if let Some((files, dir_stamps, ignore_stamps)) = snapshot
+        && refs::ignore_stamps_match(&ignore_stamps)
         && dir_stamps
             .iter()
             .all(|(dp, stamp)| refs::dir_stamp(dp).as_ref() == Some(stamp))
     {
         return Ok(files);
     }
-    let (files, dirs) =
+    let (files, dirs, ignore_stamps) =
         refs::walk_files_and_dirs(&state.project.root, state.project.ignored(), &exts)?;
     if let Ok(mut cache) = state.symbol_files_cache.lock() {
         *cache = Some(SymbolFilesCache {
             extensions: exts.clone(),
             files: files.clone(),
             dir_stamps: dirs.into_iter().collect(),
+            ignore_stamps,
         });
     }
     Ok(files)
@@ -1228,22 +1238,26 @@ async fn lsp_reference_locations(
             ptr: client_ptr,
             files: HashMap::new(),
             dir_stamps: HashMap::new(),
+            ignore_stamps: Vec::new(),
         });
         if sync.pid != client_pid || sync.ptr != client_ptr {
             sync.pid = client_pid;
             sync.ptr = client_ptr;
             sync.files.clear();
             sync.dir_stamps.clear();
+            sync.ignore_stamps.clear();
         }
         let dirs_dirty = sync.dir_stamps.is_empty()
+            || !refs::ignore_stamps_match(&sync.ignore_stamps)
             || sync
                 .dir_stamps
                 .iter()
                 .any(|(p, stamp)| refs::dir_stamp(p).as_ref() != Some(stamp));
         let files = if dirs_dirty {
             match refs::walk_files_and_dirs(&state.project.root, state.project.ignored(), &exts) {
-                Ok((files, dirs)) => {
+                Ok((files, dirs, ignore_stamps)) => {
                     sync.dir_stamps = dirs;
+                    sync.ignore_stamps = ignore_stamps;
                     files
                 }
                 Err(_) => Vec::new(),
@@ -5583,6 +5597,40 @@ mod tests {
         write("newdir/f.ts", "export const f = 1;\n");
         assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
         fs::remove_file(root.join("a.ts")).unwrap();
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn symbol_files_cache_detects_gitignore_edit() {
+        // .gitignore icerik duzenlemesi dizin mtime'ini degistirmez;
+        // onbellek yine de taze yuruyusle birebir olmali.
+        let root = test_temp_dir("symfiles-gitignore");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+        };
+        write("a.ts", "export const a = 1;\n");
+        write("b.ts", "export const b = 1;\n");
+        write(".gitignore", "b.ts\n");
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        let fresh = |st: &Arc<ProjectState>| {
+            let exts = extensions_for_families(&active_families(&st.project));
+            let opts = WalkOpts {
+                ignored_paths: st.project.ignored(),
+                extensions: Some(&exts),
+                include_glob: None,
+                exclude_glob: None,
+            };
+            fsutil::walk_files(&st.project.root, None, &opts).unwrap()
+        };
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        write(".gitignore", "# nothing ignored\n");
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        write(".gitignore", "a.ts\n");
         assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
         engine.shutdown().await;
         fs::remove_dir_all(&root).unwrap();
