@@ -948,88 +948,120 @@ fn search_lines_fallback(re: &Regex, rel: &str, text: &str, opts: &SearchOpts) -
 }
 
 /// Read the whole file (invalid UTF-8 => skip) and find matches spanning
-/// multiple lines.
+/// multiple lines. Matches arrive in offset order, so the current line is
+/// tracked incrementally (one forward newline scan, no per-file line-index
+/// vectors or allocations); hit lines and context are sliced on demand.
+/// The trailing phantom line after a final newline is clamped to the last
+/// real line, mirroring the old starts/lines construction.
 fn search_multiline(re: &Regex, rel: &str, path: &Path, opts: &SearchOpts) -> Vec<SearchHit> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };
     let bytes = text.as_bytes();
-
-    // Byte offset where each line starts.
-    let mut starts: Vec<usize> = vec![0];
-    for (i, b) in bytes.iter().enumerate() {
-        if *b == b'\n' {
-            starts.push(i + 1);
-        }
-    }
-    // Line contents without terminators.
-    let mut lines: Vec<&str> = Vec::with_capacity(starts.len());
-    for k in 0..starts.len() {
-        let s = starts[k];
-        let e = if k + 1 < starts.len() {
-            starts[k + 1]
-        } else {
-            text.len()
-        };
-        let mut end = e;
-        if end > s && bytes[end - 1] == b'\n' {
-            end -= 1;
-            if end > s && bytes[end - 1] == b'\r' {
-                end -= 1;
-            }
-        }
-        lines.push(&text[s..end]);
-    }
-    // A trailing newline creates a phantom empty last line; drop it.
-    if bytes.last() == Some(&b'\n') {
-        lines.pop();
-        starts.pop();
-    }
-
-    let line_of = |off: usize| -> usize {
-        match starts.binary_search(&off) {
-            Ok(k) => k,
-            Err(k) => k - 1,
-        }
-    };
-
     let before = opts.context_lines_before;
     let after = opts.context_lines_after;
+    let trailing_newline = bytes.last() == Some(&b'\n');
+    let line_slice = |start: usize| -> (&str, usize) {
+        let eol = match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(off) => start + off,
+            None => text.len(),
+        };
+        let mut end = eol;
+        if eol < text.len() && end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        (
+            &text[start..end],
+            if eol < text.len() { eol + 1 } else { eol },
+        )
+    };
+    let last_line_start = || match bytes[..text.len().saturating_sub(1)]
+        .iter()
+        .rposition(|&b| b == b'\n')
+    {
+        Some(nl) => nl + 1,
+        None => 0,
+    };
+
     let mut hits = Vec::new();
     let mut last_start_line: Option<usize> = None;
+    let mut scanned = 0usize;
+    let mut line_idx = 0usize;
+    let mut line_start = 0usize;
     for m in re.find_iter(&text) {
-        let start_line = line_of(m.start());
+        for (off, &b) in bytes[scanned..m.start()].iter().enumerate() {
+            if b == b'\n' {
+                line_idx += 1;
+                line_start = scanned + off + 1;
+            }
+        }
+        scanned = m.start();
+        let (start_line, start_line_start) =
+            if m.start() == text.len() && trailing_newline && !text.is_empty() {
+                (line_idx.saturating_sub(1), last_line_start())
+            } else {
+                (line_idx, line_start)
+            };
         if last_start_line == Some(start_line) {
-            continue; // several matches on the same start line: single hit
+            continue;
         }
         last_start_line = Some(start_line);
-        let mut end_line = line_of(m.end());
-        // A non-empty match ending exactly at a line boundary covers up to the
-        // previous line (the trailing newline is a separator). Never decrement
-        // for zero-width matches or single-line matches: that would underflow
-        // or produce end_line < start_line.
+        for (off, &b) in bytes[scanned..m.end()].iter().enumerate() {
+            if b == b'\n' {
+                line_idx += 1;
+                line_start = scanned + off + 1;
+            }
+        }
+        scanned = m.end();
+        let mut end_line = if m.end() == text.len() && trailing_newline && !text.is_empty() {
+            line_idx.saturating_sub(1)
+        } else {
+            line_idx
+        };
         if m.start() < m.end()
             && end_line > start_line
             && m.end() < text.len()
-            && starts.binary_search(&m.end()).is_ok()
+            && m.end() > 0
+            && bytes[m.end() - 1] == b'\n'
         {
             end_line -= 1;
         }
-        let ctx_start = start_line.saturating_sub(before);
-        let ctx_end = (end_line + after + 1).min(lines.len());
+        let mut context_before: Vec<(usize, String)> = Vec::new();
+        let mut cur_start = start_line_start;
+        for back in 1..=before.min(start_line) {
+            let prev_end = cur_start - 1;
+            let prev_start = match bytes[..prev_end].iter().rposition(|&b| b == b'\n') {
+                Some(nl) => nl + 1,
+                None => 0,
+            };
+            let mut content_end = prev_end;
+            if content_end > prev_start && bytes[content_end - 1] == b'\r' {
+                content_end -= 1;
+            }
+            context_before.push((start_line - back, text[prev_start..content_end].to_string()));
+            cur_start = prev_start;
+        }
+        context_before.reverse();
+        let mut matched_lines: Vec<String> = Vec::new();
+        let mut pos = start_line_start;
+        for _ in start_line..=end_line {
+            let (content, next) = line_slice(pos);
+            matched_lines.push(content.to_string());
+            pos = next;
+        }
+        let mut context_after: Vec<(usize, String)> = Vec::new();
+        while context_after.len() < after && pos < text.len() {
+            let (content, next) = line_slice(pos);
+            context_after.push((end_line + 1 + context_after.len(), content.to_string()));
+            pos = next;
+        }
         hits.push(SearchHit {
             path: rel.to_string(),
             line: start_line,
-            matched_lines: (start_line..=end_line)
-                .map(|k| lines[k].to_string())
-                .collect(),
-            context_before: (ctx_start..start_line)
-                .map(|n| (n, lines[n].to_string()))
-                .collect(),
-            context_after: ((end_line + 1)..ctx_end)
-                .map(|n| (n, lines[n].to_string()))
-                .collect(),
+            matched_lines,
+            context_before,
+            context_after,
         });
     }
     hits
@@ -1521,6 +1553,139 @@ mod tests {
         let hits = search_pattern(&root, &no_ignored, "alpha\\z", &opts).unwrap();
         assert_eq!(lines_of(&hits), vec![("src/a.txt".to_string(), 0)]);
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_multiline_incremental_matches_oracle_on_edges() {
+        fn oracle(
+            re: &Regex,
+            rel: &str,
+            text: &str,
+            before: usize,
+            after: usize,
+        ) -> Vec<SearchHit> {
+            let bytes = text.as_bytes();
+            let mut starts: Vec<usize> = vec![0];
+            for (i, b) in bytes.iter().enumerate() {
+                if *b == b'\n' {
+                    starts.push(i + 1);
+                }
+            }
+            let mut lines: Vec<&str> = Vec::with_capacity(starts.len());
+            for k in 0..starts.len() {
+                let s = starts[k];
+                let e = if k + 1 < starts.len() {
+                    starts[k + 1]
+                } else {
+                    text.len()
+                };
+                let mut end = e;
+                if end > s && bytes[end - 1] == b'\n' {
+                    end -= 1;
+                    if end > s && bytes[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                }
+                lines.push(&text[s..end]);
+            }
+            if bytes.last() == Some(&b'\n') {
+                lines.pop();
+                starts.pop();
+            }
+            let line_of = |off: usize| -> usize {
+                match starts.binary_search(&off) {
+                    Ok(k) => k,
+                    Err(k) => k - 1,
+                }
+            };
+            let mut hits = Vec::new();
+            let mut last_start_line: Option<usize> = None;
+            for m in re.find_iter(text) {
+                let start_line = line_of(m.start());
+                if last_start_line == Some(start_line) {
+                    continue;
+                }
+                last_start_line = Some(start_line);
+                let mut end_line = line_of(m.end());
+                if m.start() < m.end()
+                    && end_line > start_line
+                    && m.end() < text.len()
+                    && starts.binary_search(&m.end()).is_ok()
+                {
+                    end_line -= 1;
+                }
+                let ctx_start = start_line.saturating_sub(before);
+                let ctx_end = (end_line + after + 1).min(lines.len());
+                hits.push(SearchHit {
+                    path: rel.to_string(),
+                    line: start_line,
+                    matched_lines: (start_line..=end_line)
+                        .map(|k| lines[k].to_string())
+                        .collect(),
+                    context_before: (ctx_start..start_line)
+                        .map(|n| (n, lines[n].to_string()))
+                        .collect(),
+                    context_after: ((end_line + 1)..ctx_end)
+                        .map(|n| (n, lines[n].to_string()))
+                        .collect(),
+                });
+            }
+            hits
+        }
+        let root = temp_root("multiline-oracle");
+        let texts = [
+            "",
+            "\n",
+            "a\n",
+            "a\n\n",
+            "a\n\nb\n",
+            "a\r\nb\r\n",
+            "a\rb\nc\r",
+            "start\nmiddle\nend\nother\n",
+            "start\nmiddle\nend",
+            "héllo\nwörld\n",
+            "\n\n\n",
+            "one two\nthree four\n",
+            "trailing\r\n\r\nlast\r",
+        ];
+        let patterns = [
+            "a*",
+            ".*",
+            "^",
+            "$",
+            "^$",
+            "o.*",
+            "\n",
+            "b\n",
+            "start.*end",
+            "two\nthree",
+            "",
+            "\\r\n",
+            "e",
+        ];
+        let rel = "src/x.txt";
+        for text in texts {
+            write(&root, rel, text);
+            let path = root.join(rel);
+            for pat in patterns {
+                let re = Regex::new(&format!("(?s)(?m){pat}")).unwrap();
+                for (before, after) in [(0usize, 0usize), (1, 1), (2, 3)] {
+                    let opts = SearchOpts {
+                        multiline: true,
+                        context_lines_before: before,
+                        context_lines_after: after,
+                        ..Default::default()
+                    };
+                    let got = search_multiline(&re, rel, &path, &opts);
+                    let want = oracle(&re, rel, text, before, after);
+                    assert_eq!(
+                        got, want,
+                        "text={text:?} pat={pat:?} before={before} after={after}"
+                    );
+                }
+            }
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 
