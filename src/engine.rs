@@ -1918,6 +1918,78 @@ fn format_shell_result(
     .to_string()
 }
 
+/// Render one display-line range of text exactly as the old
+/// split_display_lines + join build did, but without allocating
+/// a String per line (or the joined result twice): the selected
+/// borrowed slices are char-counted first (ASCII fast path), so an
+/// over-limit answer bails with the exact total before any result
+/// String is built, and a within-limit answer is pushed into one
+/// exact-capacity String. Err carries the exact char total.
+fn render_read_file_range(
+    text: &str,
+    start_line: i64,
+    end_line: Option<i64>,
+    limit: usize,
+) -> Result<String, usize> {
+    let n = (text.matches('\n').count() + usize::from(!text.ends_with('\n'))) as i64;
+    let mut start = start_line;
+    if start < 0 {
+        start = (n + start).max(0);
+    }
+    if start > n {
+        start = n;
+    }
+    let end_excl = match end_line {
+        None => n,
+        Some(e) => {
+            if e < 0 {
+                (n + e + 1).max(0)
+            } else {
+                e + 1
+            }
+        }
+    };
+    let end_excl = end_excl.clamp(start, n);
+    let (start, end_excl) = (start as usize, end_excl as usize);
+    // The phantom piece after a trailing newline has index n and is
+    // never inside [start, end_excl), matching split_display_lines
+    // popping the final empty piece.
+    let mut total_chars = 0usize;
+    let mut total_bytes = 0usize;
+    for (idx, piece) in text.split('\n').enumerate() {
+        if idx < start {
+            continue;
+        }
+        if idx >= end_excl {
+            break;
+        }
+        let line = piece.strip_suffix('\r').unwrap_or(piece);
+        total_chars += if line.is_ascii() {
+            line.len()
+        } else {
+            line.chars().count()
+        } + usize::from(idx > start);
+        total_bytes += line.len() + usize::from(idx > start);
+    }
+    if total_chars > limit {
+        return Err(total_chars);
+    }
+    let mut out = String::with_capacity(total_bytes);
+    for (idx, piece) in text.split('\n').enumerate() {
+        if idx < start {
+            continue;
+        }
+        if idx >= end_excl {
+            break;
+        }
+        if idx > start {
+            out.push('\n');
+        }
+        out.push_str(piece.strip_suffix('\r').unwrap_or(piece));
+    }
+    Ok(out)
+}
+
 impl Engine {
     pub fn new(root: &Path, cwd: PathBuf) -> Result<Arc<Self>> {
         Self::new_inner(root, cwd, false)
@@ -2198,35 +2270,13 @@ impl Engine {
         let abs = st.project.resolve(relative_path)?;
         let text = fs::read_to_string(&abs)
             .with_context(|| format!("File not found or unreadable: {relative_path}"))?;
-        let lines = edits::split_display_lines(&text);
-        let n = lines.len() as i64;
-        let mut start = start_line;
-        if start < 0 {
-            start = (n + start).max(0);
-        }
-        if start > n {
-            start = n;
-        }
-        let end_excl = match end_line {
-            None => n,
-            Some(e) => {
-                if e < 0 {
-                    (n + e + 1).max(0)
-                } else {
-                    e + 1
-                }
-            }
-        };
-        let end_excl = end_excl.clamp(start, n);
-        let result = lines[start as usize..end_excl as usize].join("\n");
         let limit = max_chars(max_answer_chars);
-        if result.chars().count() > limit {
-            bail!(
-                "Content length {} exceeds max_answer_chars={limit}. Read fewer lines or increase max_answer_chars.",
-                result.chars().count()
-            );
+        match render_read_file_range(&text, start_line, end_line, limit) {
+            Ok(result) => Ok(result),
+            Err(total) => bail!(
+                "Content length {total} exceeds max_answer_chars={limit}. Read fewer lines or increase max_answer_chars."
+            ),
         }
-        Ok(result)
     }
 
     pub async fn create_text_file(&self, relative_path: &str, content: &str) -> Result<String> {
@@ -6441,5 +6491,85 @@ mod tests {
             render_overview_counts(&overview_depth0_buckets(&[])),
             "Symbol counts by kind:\n{}"
         );
+    }
+    #[test]
+    fn read_file_range_matches_split_join_oracle() {
+        fn old_oracle(
+            text: &str,
+            start_line: i64,
+            end_line: Option<i64>,
+            limit: usize,
+        ) -> Result<String, usize> {
+            let lines = edits::split_display_lines(text);
+            let n = lines.len() as i64;
+            let mut start = start_line;
+            if start < 0 {
+                start = (n + start).max(0);
+            }
+            if start > n {
+                start = n;
+            }
+            let end_excl = match end_line {
+                None => n,
+                Some(e) => {
+                    if e < 0 {
+                        (n + e + 1).max(0)
+                    } else {
+                        e + 1
+                    }
+                }
+            };
+            let end_excl = end_excl.clamp(start, n);
+            let result = lines[start as usize..end_excl as usize].join("\n");
+            let total = result.chars().count();
+            if total > limit {
+                Err(total)
+            } else {
+                Ok(result)
+            }
+        }
+        let texts: Vec<&str> = vec![
+            "",
+            "a",
+            "a\n",
+            "a\nb\n",
+            "a\nb",
+            "\n",
+            "\n\n",
+            "a\r\nb\r\nc",
+            "a\rb\nc\r\r\nd",
+            "café\n😀 satır\nson\n",
+            "bir\niki\nüç\ndört\nbeş",
+        ];
+        let ranges: Vec<(i64, Option<i64>)> = vec![
+            (0, None),
+            (0, Some(0)),
+            (1, Some(2)),
+            (2, Some(100)),
+            (-1, None),
+            (-100, Some(-1)),
+            (0, Some(-2)),
+            (100, None),
+            (2, Some(1)),
+            (-2, Some(-1)),
+        ];
+        for text in &texts {
+            for (start, end) in &ranges {
+                let full = old_oracle(text, *start, *end, usize::MAX).unwrap();
+                let total = full.chars().count();
+                let mut limits = vec![usize::MAX, total, total + 1];
+                if total > 0 {
+                    limits.push(total - 1);
+                }
+                limits.push(0);
+                for limit in limits {
+                    assert_eq!(
+                        render_read_file_range(text, *start, *end, limit),
+                        old_oracle(text, *start, *end, limit),
+                        "text={text:?} start={start} end={end:?} limit={limit}"
+                    );
+                }
+            }
+        }
     }
 }
