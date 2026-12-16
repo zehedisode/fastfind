@@ -25,6 +25,13 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     }
 }
 
+async fn send_raw(writer: &Writer, line: &str) {
+    let mut w = writer.lock().await;
+    let _ = w.write_all(line.as_bytes()).await;
+    let _ = w.write_all(b"\n").await;
+    let _ = w.flush().await;
+}
+
 async fn send(writer: &Writer, msg: &Value) {
     let mut w = writer.lock().await;
     if let Ok(line) = serde_json::to_string(msg) {
@@ -72,8 +79,20 @@ async fn handle_request(
             send(&writer, &response(id, json!({}))).await;
         }
         "tools/list" => {
-            let defs = tools::active_tool_definitions(&engine).await;
-            send(&writer, &response(id, json!({"tools": defs}))).await;
+            // Dislanan arac yoksa hazir JSON kullan: tanimlar her cagrida
+            // yeniden kurulup serilestirilmiyor (sicak yol ~0.9ms -> dogrudan yazim).
+            let st = engine.current().await;
+            if st.project.config.excluded_tools.is_empty() {
+                let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
+                let line = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{{\"tools\":{}}}}}",
+                    tools::tool_definitions_json()
+                );
+                send_raw(&writer, &line).await;
+            } else {
+                let defs = tools::active_tool_definitions(&engine).await;
+                send(&writer, &response(id, json!({"tools": defs}))).await;
+            }
         }
         "tools/call" => {
             let name = params

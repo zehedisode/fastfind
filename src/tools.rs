@@ -34,6 +34,15 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
     })
 }
 
+/// Tum arac tanimlarinin onceden serilestirilmis JSON dizisi (tools/list sicak yolu).
+/// Tanımlar statik oldugu icin ilk cagrida bir kez uretilip sonrasi yeniden kullanilir.
+pub fn tool_definitions_json() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        serde_json::to_string(&tool_definitions()).unwrap_or_else(|_| "[]".to_string())
+    })
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     let mode_prop = || json!({"type": "string", "enum": ["literal", "regex"], "description": "How to interpret needle: 'literal' (exact match) or 'regex' (regular expression with DOTALL and MULTILINE semantics; use $!1, $!2 for group backreferences in repl)."});
     vec![
@@ -865,5 +874,17 @@ mod tests {
         ] {
             assert!(!is_mutating_tool(name), "{name} should stay parallel");
         }
+    }
+    #[test]
+    fn tool_definitions_json_matches_definitions() {
+        let cached = tool_definitions_json();
+        let parsed: Value = serde_json::from_str(cached).expect("cached tools JSON must parse");
+        assert_eq!(parsed, Value::Array(tool_definitions()));
+        assert_eq!(parsed.as_array().map(|a| a.len()), Some(30));
+        // Ikinci cagri ayni bellegi dondurur (yeniden serilestirme yok).
+        assert!(std::ptr::eq(
+            cached.as_bytes(),
+            tool_definitions_json().as_bytes()
+        ));
     }
 }
