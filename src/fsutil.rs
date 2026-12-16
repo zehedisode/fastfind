@@ -845,40 +845,24 @@ fn search_lines(
         return search_lines_fallback(re, rel, &text, opts);
     }
 
-    // Byte offset where each line starts (mirrors search_multiline).
+    // Matches arrive in offset order, so track the current line
+    // incrementally: advance (line_idx, line_start) by scanning for '\n' up
+    // to each match. Files without matches never pay for a line-index pass
+    // or its allocations; hit lines and context are sliced on demand.
     let bytes = text.as_bytes();
-    let mut starts: Vec<usize> = vec![0];
-    for (i, b) in bytes.iter().enumerate() {
-        if *b == b'\n' {
-            starts.push(i + 1);
-        }
-    }
-    let mut lines: Vec<&str> = Vec::with_capacity(starts.len());
-    for k in 0..starts.len() {
-        let s = starts[k];
-        let e = if k + 1 < starts.len() {
-            starts[k + 1] - 1 // drop the '\n' separator (no '\r' on this path)
-        } else {
-            text.len()
-        };
-        lines.push(&text[s..e]);
-    }
-    // A trailing newline creates a phantom empty last line; drop it.
-    if bytes.last() == Some(&b'\n') {
-        lines.pop();
-        starts.pop();
-    }
-    let line_of = |off: usize| -> usize {
-        match starts.binary_search(&off) {
-            Ok(k) => k,
-            Err(k) => k - 1,
-        }
-    };
-
     let before = opts.context_lines_before;
     let after = opts.context_lines_after;
+    let line_end = |start: usize| -> usize {
+        match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(off) => start + off,
+            None => text.len(),
+        }
+    };
     let mut hits = Vec::new();
     let mut last_start_line: Option<usize> = None;
+    let mut scanned = 0usize; // bytes before this offset are accounted for
+    let mut line_idx = 0usize;
+    let mut line_start = 0usize;
     for m in re_whole.find_iter(&text) {
         if m.as_str().contains('\n') {
             // A match spanning lines can never occur in per-line mode;
@@ -888,23 +872,49 @@ fn search_lines(
         if m.start() == text.len() && bytes.last() == Some(&b'\n') {
             continue; // match on the phantom line after a trailing newline
         }
-        let start_line = line_of(m.start());
-        if start_line >= lines.len() || last_start_line == Some(start_line) {
-            continue; // phantom line past EOF, or same-line duplicate
+        for (off, &b) in bytes[scanned..m.start()].iter().enumerate() {
+            if b == b'\n' {
+                line_idx += 1;
+                line_start = scanned + off + 1;
+            }
         }
-        last_start_line = Some(start_line);
-        let ctx_start = start_line.saturating_sub(before);
-        let ctx_end = (start_line + after + 1).min(lines.len());
+        scanned = m.start();
+        if last_start_line == Some(line_idx) {
+            continue; // same-line duplicate
+        }
+        last_start_line = Some(line_idx);
+        let end = line_end(line_start);
+        // Context before: walk backwards over the preceding '\n's.
+        let mut context_before: Vec<(usize, String)> = Vec::new();
+        let mut cur_start = line_start;
+        for back in 1..=before.min(line_idx) {
+            let prev_end = cur_start - 1; // the '\n' ending the previous line
+            let prev_start = match bytes[..prev_end].iter().rposition(|&b| b == b'\n') {
+                Some(nl) => nl + 1,
+                None => 0,
+            };
+            context_before.push((line_idx - back, text[prev_start..prev_end].to_string()));
+            cur_start = prev_start;
+        }
+        context_before.reverse();
+        // Context after: forward from the '\n' terminating this line. A
+        // next_start at text.len() is the phantom line dropped earlier.
+        let mut context_after: Vec<(usize, String)> = Vec::new();
+        let mut next_start = end + 1;
+        while context_after.len() < after && next_start < text.len() {
+            let e = line_end(next_start);
+            context_after.push((
+                line_idx + 1 + context_after.len(),
+                text[next_start..e].to_string(),
+            ));
+            next_start = e + 1;
+        }
         hits.push(SearchHit {
             path: rel.to_string(),
-            line: start_line,
-            matched_lines: vec![lines[start_line].to_string()],
-            context_before: (ctx_start..start_line)
-                .map(|n| (n, lines[n].to_string()))
-                .collect(),
-            context_after: ((start_line + 1)..ctx_end)
-                .map(|n| (n, lines[n].to_string()))
-                .collect(),
+            line: line_idx,
+            matched_lines: vec![text[line_start..end].to_string()],
+            context_before,
+            context_after,
         });
     }
     hits
@@ -1864,6 +1874,46 @@ mod tests {
         assert_eq!(got[3].as_deref(), Some("content-199"));
         // Boş girdi boş çıktı.
         assert!(read_files_parallel(&[]).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_lines_fast_path_matches_fallback_on_edges() {
+        // The incremental line tracking must reproduce the exact per-line
+        // scan: first/last lines, trailing-newline phantom, empty lines in
+        // context, adjacent hits, and context clipping at both ends.
+        let root = temp_root("searchlines-edges");
+        let texts = [
+            "alpha\nbeta needle\ngamma\n",
+            "alpha\nbeta needle\ngamma",
+            "needle first\n\n\nlast needle",
+            "\nneedle\n\n",
+            "one\ntwo needle\nthree needle\nfour\n",
+            "needle\nneedle\nneedle",
+            "no hits here\nnone at all\n",
+            "\n\n\n",
+        ];
+        let path = root.join("case.txt");
+        for (before, after) in [(0usize, 0usize), (2, 2), (5, 5)] {
+            let opts = SearchOpts {
+                context_lines_before: before,
+                context_lines_after: after,
+                ..Default::default()
+            };
+            for text in texts {
+                fs::write(&path, text).unwrap();
+                for pattern in ["needle", "^needle", "needle$", "^beta needle$", ""] {
+                    let re = Regex::new(pattern).unwrap();
+                    let re_whole = Regex::new(&format!("(?m){pattern}")).unwrap();
+                    let fast = search_lines(&re, Some(&re_whole), "case.txt", &path, &opts);
+                    let reference = search_lines_fallback(&re, "case.txt", text, &opts);
+                    assert_eq!(
+                        fast, reference,
+                        "text={text:?} pattern={pattern:?} ctx={before}/{after}"
+                    );
+                }
+            }
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }
