@@ -810,6 +810,25 @@ fn canonical_within_root_cached(
     canon
 }
 
+/// Dosya basina bir kez kurulan ContainingIndex onbellegiyle en icteki
+/// kapsayan sembolu bul. Gecersiz agacta (index None) eski tam taramaya
+/// duser; sonuc deepest_containing ile birebir aynidir.
+fn containing_cached<'a>(
+    cache: &'a mut HashMap<PathBuf, Option<symbols::ContainingIndex>>,
+    path: &Path,
+    nodes: &'a Arc<Vec<SymbolNode>>,
+    line: u32,
+    character: u32,
+) -> Option<FoundSymbol<'a>> {
+    let entry = cache
+        .entry(path.to_path_buf())
+        .or_insert_with(|| symbols::ContainingIndex::new(nodes.clone()));
+    match entry {
+        Some(index) => index.find(line, character),
+        None => symbols::deepest_containing(nodes, line, character),
+    }
+}
+
 /// Referans konumlarını dosyaya göre grupla (ilk görülen dosya sırası ve
 /// dosya-içi satır sırası korunur). Kök bir kez, her farklı dosya bir kez
 /// canonicalize edilir; tekrarlayan referanslar HashMap indeksiyle bulunur
@@ -2447,6 +2466,8 @@ impl Engine {
         let mut over_limit = false;
         let canon_root = fs::canonicalize(&p.root).ok();
         let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut containing_cache: HashMap<PathBuf, Option<symbols::ContainingIndex>> =
+            HashMap::new();
         for (loc_path, loc_range) in locations {
             let Some(loc_path) =
                 canonical_within_root_cached(canon_root.as_deref(), &mut canon_cache, &loc_path)
@@ -2461,8 +2482,13 @@ impl Engine {
                 .document_symbols_file(&loc_path)
                 .await
                 .unwrap_or_default();
-            let found =
-                symbols::deepest_containing(&nodes, loc_range.start_line, loc_range.start_char);
+            let found = containing_cached(
+                &mut containing_cache,
+                &loc_path,
+                &nodes,
+                loc_range.start_line,
+                loc_range.start_char,
+            );
             let (np, kind, rng) = match found {
                 Some(f) => {
                     if !include_kinds_ok(f.node.kind, include_kinds, exclude_kinds) {
@@ -2593,6 +2619,8 @@ impl Engine {
                 let mut items = Vec::new();
                 let canon_root = fs::canonicalize(&p.root).ok();
                 let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+                let mut containing_cache: HashMap<PathBuf, Option<symbols::ContainingIndex>> =
+                    HashMap::new();
                 for (path, rng) in normalize_locations(&locs_raw) {
                     let Some(path) = canonical_within_root_cached(
                         canon_root.as_deref(),
@@ -2602,9 +2630,13 @@ impl Engine {
                         continue;
                     };
                     let nodes = st.document_symbols_file(&path).await.unwrap_or_default();
-                    if let Some(f) =
-                        symbols::deepest_containing(&nodes, rng.start_line, rng.start_char)
-                    {
+                    if let Some(f) = containing_cached(
+                        &mut containing_cache,
+                        &path,
+                        &nodes,
+                        rng.start_line,
+                        rng.start_char,
+                    ) {
                         items.push(json!({
                             "uri": uri_for_path(&path),
                             "name": f.node.name,
@@ -2638,6 +2670,8 @@ impl Engine {
         let mut count: usize = 0;
         let canon_root = fs::canonicalize(&p.root).ok();
         let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut containing_cache: HashMap<PathBuf, Option<symbols::ContainingIndex>> =
+            HashMap::new();
         for item in feed {
             let Some(uri) = item.get("uri").and_then(|u| u.as_str()) else {
                 continue;
@@ -2687,7 +2721,13 @@ impl Engine {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(rng.start_char as u64) as u32;
             let nodes = st.document_symbols_file(&path).await.unwrap_or_default();
-            let found = symbols::deepest_containing(&nodes, sel_start_line, sel_start_char);
+            let found = containing_cached(
+                &mut containing_cache,
+                &path,
+                &nodes,
+                sel_start_line,
+                sel_start_char,
+            );
             let (np, kind, body_range) = match found {
                 Some(f) => (f.name_path.clone(), f.node.kind, f.node.range),
                 None => (name, item_kind, rng),
@@ -5358,5 +5398,97 @@ mod tests {
             .is_empty()
         );
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn containing_cached_matches_scan_and_falls_back() {
+        fn nd(
+            name: &str,
+            kind: u32,
+            sl: u32,
+            sc: u32,
+            el: u32,
+            ec: u32,
+            children: Vec<SymbolNode>,
+        ) -> SymbolNode {
+            SymbolNode {
+                name: name.to_string(),
+                kind,
+                range: LspRange {
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: el,
+                    end_char: ec,
+                },
+                selection: LspRange {
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: sl,
+                    end_char: sc + 1,
+                },
+                children,
+                detail: None,
+            }
+        }
+        fn assert_matches(
+            cache: &mut HashMap<PathBuf, Option<symbols::ContainingIndex>>,
+            path: &Path,
+            nodes: &Arc<Vec<SymbolNode>>,
+        ) {
+            for line in 0..=32u32 {
+                for ch in [0u32, 1, 4, 5, 10] {
+                    let fast = containing_cached(cache, path, nodes, line, ch);
+                    let slow = symbols::deepest_containing(nodes, line, ch);
+                    match (&fast, &slow) {
+                        (None, None) => {}
+                        (Some(f), Some(s)) => {
+                            assert!(std::ptr::eq(f.node, s.node), "node {line}:{ch}");
+                            assert_eq!(f.name_path, s.name_path, "path {line}:{ch}");
+                            assert_eq!(f.components, s.components, "comp {line}:{ch}");
+                        }
+                        _ => panic!("existence {line}:{ch}"),
+                    }
+                }
+            }
+        }
+        let valid = Arc::new(vec![
+            nd(
+                "Foo",
+                5,
+                0,
+                0,
+                20,
+                1,
+                vec![
+                    nd(
+                        "bar",
+                        6,
+                        1,
+                        2,
+                        5,
+                        1,
+                        vec![nd("deep", 6, 2, 4, 3, 1, vec![])],
+                    ),
+                    nd("bar", 6, 6, 2, 9, 1, vec![]),
+                    nd("baz", 6, 10, 2, 14, 1, vec![]),
+                ],
+            ),
+            nd("Wide", 5, 21, 0, 30, 1, vec![]),
+        ]);
+        let pa = PathBuf::from("a.rs");
+        let mut cache: HashMap<PathBuf, Option<symbols::ContainingIndex>> = HashMap::new();
+        assert_matches(&mut cache, &pa, &valid);
+        assert_eq!(cache.len(), 1);
+        assert!(cache[&pa].is_some());
+        // Gecersiz agac (sirali olmayan kardesler): indeks kurulamaz,
+        // eski taramaya dusulur ve sonuc yine birebir aynidir.
+        let bad = Arc::new(vec![
+            nd("B", 5, 20, 0, 30, 1, vec![]),
+            nd("A", 5, 0, 0, 10, 1, vec![]),
+        ]);
+        let pb = PathBuf::from("b.rs");
+        assert_matches(&mut cache, &pb, &bad);
+        assert!(cache[&pb].is_none());
+        assert_eq!(cache.len(), 2);
     }
 }
