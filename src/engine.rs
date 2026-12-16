@@ -135,6 +135,16 @@ struct FindFilesCache {
     ignore_stamps: refs::IgnoreStamps,
 }
 
+/// list_dir onbellegi: (rel dizin, recursive, skip_ignored) anahtari ->
+/// fsutil::list_dir ciktisi + tum alt dizin damgalari (gizli dizinler dahil,
+/// skip=false dogrulugu icin) + skip=true ise ignore damgalari.
+struct ListDirCache {
+    ignored: Vec<String>,
+    entries: Vec<(String, bool)>,
+    dir_stamps: Vec<(PathBuf, (u128, u64))>,
+    ignore_stamps: refs::IgnoreStamps,
+}
+
 pub struct ProjectState {
     pub project: Project,
     lsp: Arc<LspManager>,
@@ -145,6 +155,7 @@ pub struct ProjectState {
     refs_index: Mutex<Option<refs::RefIndex>>,
     symbol_files_cache: std::sync::Mutex<HashMap<String, SymbolFilesCache>>,
     find_files_cache: std::sync::Mutex<HashMap<(String, bool), FindFilesCache>>,
+    list_dir_cache: std::sync::Mutex<HashMap<(String, bool, bool), ListDirCache>>,
     lsp_synced: Mutex<Option<LspSyncState>>,
     dirty: AtomicBool,
 }
@@ -456,6 +467,7 @@ impl ProjectState {
             refs_index: Mutex::new(None),
             symbol_files_cache: std::sync::Mutex::new(HashMap::new()),
             find_files_cache: std::sync::Mutex::new(HashMap::new()),
+            list_dir_cache: std::sync::Mutex::new(HashMap::new()),
             lsp_synced: Mutex::new(None),
             dirty: AtomicBool::new(false),
         }
@@ -634,6 +646,9 @@ impl ProjectState {
             c.clear();
         }
         if let Ok(mut c) = self.find_files_cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut c) = self.list_dir_cache.lock() {
             c.clear();
         }
         self.line_cache.lock().await.clear();
@@ -1082,6 +1097,97 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
         );
     }
     Ok(files)
+}
+
+/// list_dir girdisi: sicak yolda damga dogrulamasi tutarsa onbellekli
+/// liste, degilse damgalar once toplanip (yaris guvenli yonde) taze
+/// fsutil::list_dir ciktisi onbellege konur. Baslangic dizin degilse /
+/// cozulemezse None; cagiran eski dogrudan yola (hata bicimi dahil) duser.
+fn collect_list_dir_entries(
+    state: &Arc<ProjectState>,
+    relative_path: &str,
+    recursive: bool,
+    skip_ignored: bool,
+) -> Option<Vec<(String, bool)>> {
+    let root = &state.project.root;
+    let rel_arg = if relative_path.trim().is_empty() {
+        "."
+    } else {
+        relative_path
+    };
+    let start = fsutil::resolve_within_root(root, rel_arg).ok()?;
+    if !start.is_dir() {
+        return None;
+    }
+    let key = (fsutil::rel_string(root, &start), recursive, skip_ignored);
+    let ignored_sig = state.project.ignored().to_vec();
+    let snapshot = {
+        let cache = state
+            .list_dir_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).and_then(|c| {
+            if c.ignored == ignored_sig && !c.dir_stamps.is_empty() {
+                Some((
+                    c.entries.clone(),
+                    c.dir_stamps.clone(),
+                    c.ignore_stamps.clone(),
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((entries, dir_stamps, ignore_stamps)) = snapshot
+        && refs::ignore_stamps_match(&ignore_stamps)
+        && dir_stamps
+            .iter()
+            .all(|(dp, stamp)| refs::dir_stamp(dp).as_ref() == Some(stamp))
+    {
+        return Some(entries);
+    }
+    // Damgalar listeden once: arada degisen her sey sonraki dogrulamada
+    // yakalanir. Tum alt dizinler damgalanir (budanmis/gizli dahil);
+    // symlink halkasi yok: yalniz gercek alt dizinlere inilir.
+    let mut dirs: refs::DirStamps = HashMap::new();
+    let mut stack = vec![start.clone()];
+    while let Some(d) = stack.pop() {
+        if let Some(stamp) = refs::dir_stamp(&d) {
+            dirs.insert(d.clone(), stamp);
+        }
+        if let Ok(rd) = fs::read_dir(&d) {
+            for entry in rd.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    let ignore_stamps = if skip_ignored {
+        refs::ignore_file_stamps(root, &start, &dirs)
+    } else {
+        Vec::new()
+    };
+    let entries = fsutil::list_dir(
+        root,
+        relative_path,
+        recursive,
+        state.project.ignored(),
+        skip_ignored,
+    )
+    .ok()?;
+    if let Ok(mut cache) = state.list_dir_cache.lock() {
+        cache.insert(
+            key,
+            ListDirCache {
+                ignored: ignored_sig,
+                entries: entries.clone(),
+                dir_stamps: dirs.into_iter().collect(),
+                ignore_stamps,
+            },
+        );
+    }
+    Some(entries)
 }
 
 /// find_file'in yurudugu dosya listesi (uzanti filtresiz).
@@ -2139,13 +2245,18 @@ impl Engine {
     ) -> Result<String> {
         let st = self.current().await;
         let p = &st.project;
-        match fsutil::list_dir(
-            &p.root,
-            relative_path,
-            recursive,
-            p.ignored(),
-            skip_ignored_files,
-        ) {
+        let entries_result =
+            match collect_list_dir_entries(&st, relative_path, recursive, skip_ignored_files) {
+                Some(entries) => Ok(entries),
+                None => fsutil::list_dir(
+                    &p.root,
+                    relative_path,
+                    recursive,
+                    p.ignored(),
+                    skip_ignored_files,
+                ),
+            };
+        match entries_result {
             Ok(entries) => {
                 let mut dirs = Vec::new();
                 let mut files = Vec::new();
@@ -5885,6 +5996,90 @@ mod tests {
         // Bos maske hata metni ayni kalmali.
         let err = engine.find_file("", "", true).await.unwrap_err();
         assert!(format!("{err}").contains("empty file mask"), "{err}");
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_dir_cache_matches_fresh_walk_and_detects_changes() {
+        // Sicak yol (damga tutar) + her degisiklikte taze yuruyus, ikisi de
+        // dogrudan fsutil::list_dir ciktisiyla (tam bicim) birebir olmali.
+        let root = test_temp_dir("listdir-cache");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+        };
+        write("root.txt", "x\n");
+        write("a/x.ts", "export const x = 1;\n");
+        write("a/b/y.ts", "export const y = 1;\n");
+        write(".hidden", "gizli\n");
+        write(".gitignore", "# nothing ignored\n");
+        fs::create_dir_all(root.join("empty")).unwrap();
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        let check = |rel: &'static str, rec: bool, skip: bool| {
+            let engine = &engine;
+            let proot = st.project.root.clone();
+            let ignored = st.project.ignored().to_vec();
+            async move {
+                let fresh = fsutil::list_dir(&proot, rel, rec, &ignored, skip).unwrap();
+                let mut dirs = Vec::new();
+                let mut files = Vec::new();
+                for (path, is_dir) in fresh {
+                    if is_dir {
+                        dirs.push(path);
+                    } else {
+                        files.push(path);
+                    }
+                }
+                let expected = json!({"dirs": dirs, "files": files}).to_string();
+                let out = engine.list_dir(rel, rec, skip, -1).await.unwrap();
+                assert_eq!(out, expected, "rel={rel} rec={rec} skip={skip}");
+            }
+        };
+        check(".", true, true).await;
+        check(".", true, false).await;
+        check(".", false, true).await;
+        check("a", true, true).await;
+        check("a", false, false).await;
+        {
+            let cache = st.list_dir_cache.lock().unwrap();
+            assert!(
+                cache.len() >= 4,
+                "anahtarlar onbelleklenmeli: {:?}",
+                cache.keys().collect::<Vec<_>>()
+            );
+        }
+        // Sicak yol ayni listeyi doner (kisaltilmis bicim de ayni).
+        check(".", true, true).await;
+        // Ekleme / bos dizine ekleme / yeni alt dizin / silme.
+        write("empty/f.ts", "export const f = 1;\n");
+        check(".", true, true).await;
+        write("newdir/g.ts", "export const g = 1;\n");
+        check(".", true, true).await;
+        check(".", false, true).await;
+        fs::remove_file(root.join("root.txt")).unwrap();
+        check(".", true, true).await;
+        // Gizli dosya: skip=true listeyi degistirmez, skip=false degistirir.
+        write("a/.sekret", "s\n");
+        check(".", true, true).await;
+        check(".", true, false).await;
+        // .gitignore icerik duzenlemesi: dizin damgasi degismez ama ignore
+        // damgasi bayat listeyi yakalar; skip=false etkilenmez.
+        write(".gitignore", "a/x.ts\n");
+        check(".", true, true).await;
+        check(".", true, false).await;
+        write(".gitignore", "# nothing ignored\n");
+        check(".", true, true).await;
+        // Kisaltilmis bicim sicak yolda da calisir.
+        let short = engine.list_dir(".", true, true, 60).await.unwrap();
+        assert!(short.contains("truncated"), "{short}");
+        // Tek dosya / yok yol: eski dogrudan yolun hata bicimi.
+        let out = engine.list_dir("a/x.ts", false, true, -1).await.unwrap();
+        assert!(out.contains("error"), "{out}");
+        let out = engine.list_dir("yok-boyle", false, true, -1).await.unwrap();
+        assert!(out.contains("error"), "{out}");
         engine.shutdown().await;
         fs::remove_dir_all(&root).unwrap();
     }
