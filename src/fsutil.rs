@@ -656,6 +656,42 @@ pub fn is_code_file(path: &Path) -> bool {
     CODE_EXTENSIONS.contains(&ext.as_str())
 }
 
+/// Toplu dosya okuma: çok dosyada işi iş parçacıklarına böler, az dosyada
+/// tek iş parçacığında kalır. Sıra korunur; okunamayan ya da geçersiz
+/// UTF-8 içeren dosyalar `None` döner.
+pub fn read_files_parallel(paths: &[&Path]) -> Vec<Option<String>> {
+    const PARALLEL_THRESHOLD: usize = 128;
+    let sequential = |paths: &[&Path]| {
+        paths
+            .iter()
+            .map(|p| fs::read_to_string(p).ok())
+            .collect::<Vec<_>>()
+    };
+    if paths.len() < PARALLEL_THRESHOLD {
+        return sequential(paths);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(paths.len());
+    if workers <= 1 {
+        return sequential(paths);
+    }
+    let chunk = paths.len().div_ceil(workers);
+    let mut out = Vec::with_capacity(paths.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk)
+            .map(|c| scope.spawn(move || sequential(c)))
+            .collect();
+        for h in handles {
+            out.extend(h.join().expect("read worker panicked"));
+        }
+    });
+    out
+}
+
 /// Serena search_for_pattern: regex search over project files. Rust "regex"
 /// syntax (no lookaround). Files are walked with ignore rules applied; binary
 /// / non-UTF-8 files and read errors are skipped silently. Hits are ordered
@@ -1792,6 +1828,42 @@ mod tests {
             assert!(!path.contains("vendor"));
             assert!(!path.contains("inner.tmp"));
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn read_files_parallel_preserves_order_and_marks_failures() {
+        let root = temp_root("readpar");
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for i in 0..200 {
+            let p = root.join(format!("f{i:03}.txt"));
+            fs::write(&p, format!("content-{i}")).unwrap();
+            paths.push(p);
+        }
+        // Sıra ve içerik korunur (paralel eşik üstü).
+        let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        let got = read_files_parallel(&refs);
+        assert_eq!(got.len(), 200);
+        for (i, g) in got.iter().enumerate() {
+            assert_eq!(g.as_deref(), Some(format!("content-{i}").as_str()));
+        }
+        // Eksik dosya ve geçersiz UTF-8 `None` olur, sıra bozulmaz.
+        let bad = root.join("bad.bin");
+        fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
+        let missing = root.join("missing.txt");
+        let mixed: Vec<&Path> = vec![
+            paths[0].as_path(),
+            missing.as_path(),
+            bad.as_path(),
+            paths[199].as_path(),
+        ];
+        let got = read_files_parallel(&mixed);
+        assert_eq!(got[0].as_deref(), Some("content-0"));
+        assert_eq!(got[1], None);
+        assert_eq!(got[2], None);
+        assert_eq!(got[3].as_deref(), Some("content-199"));
+        // Boş girdi boş çıktı.
+        assert!(read_files_parallel(&[]).is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 }

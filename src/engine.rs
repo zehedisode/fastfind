@@ -1131,24 +1131,40 @@ async fn lsp_reference_locations(
             let current: HashSet<&Path> = files.iter().map(|p| p.as_path()).collect();
             sync.files.retain(|p, _| current.contains(p.as_path()));
         }
-        for path in files {
-            let Some(file_lang) = lsp::language_id_for_path(&path) else {
-                continue;
-            };
-            if lsp::server_key_for_language(file_lang) != target_key {
-                continue;
+        // Dil filtresi saf olduğu için önce uygulanır; damgalar ve değişen
+        // dosyaların okuması paralel alınır, LSP'ye gönderim sırayı koruyarak
+        // tek tek yapılır.
+        let candidates: Vec<(PathBuf, &'static str)> = files
+            .into_iter()
+            .filter_map(|path| {
+                let file_lang = lsp::language_id_for_path(&path)?;
+                (lsp::server_key_for_language(file_lang) == target_key).then_some((path, file_lang))
+            })
+            .collect();
+        let cand_refs: Vec<&Path> = candidates.iter().map(|(p, _)| p.as_path()).collect();
+        let stamps: Vec<(u128, u64)> = refs::file_stamps_parallel(&cand_refs)
+            .into_iter()
+            .map(|s| s.unwrap_or((0, 0)))
+            .collect();
+        let mut deleted: Vec<usize> = Vec::new();
+        let mut changed: Vec<usize> = Vec::new();
+        for (i, ((path, _), stamp)) in candidates.iter().zip(&stamps).enumerate() {
+            if *stamp == (0, 0) && !path.exists() {
+                deleted.push(i);
+            } else if sync.files.get(path) != Some(stamp) {
+                changed.push(i);
             }
-            let stamp = file_stamp(&path);
-            if stamp == (0, 0) && !path.exists() {
-                sync.files.remove(&path);
-                continue;
-            }
-            if sync.files.get(&path) == Some(&stamp) {
-                continue;
-            }
-            if let Ok(file_text) = fs::read_to_string(&path) {
-                let _ = client.sync_document(&path, file_lang, &file_text).await;
-                sync.files.insert(path, stamp);
+        }
+        let changed_refs: Vec<&Path> = changed.iter().map(|&i| candidates[i].0.as_path()).collect();
+        let texts = fsutil::read_files_parallel(&changed_refs);
+        for &i in &deleted {
+            sync.files.remove(&candidates[i].0);
+        }
+        for (pos, &i) in changed.iter().enumerate() {
+            if let Some(file_text) = &texts[pos] {
+                let (path, file_lang) = &candidates[i];
+                let _ = client.sync_document(path, file_lang, file_text).await;
+                sync.files.insert(path.clone(), stamps[i]);
             }
         }
         let _ = client.sync_document(abs, lang, &text).await;
