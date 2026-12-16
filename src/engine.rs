@@ -2267,41 +2267,8 @@ impl Engine {
                         files.push(path);
                     }
                 }
-                let full = json!({"dirs": dirs, "files": files}).to_string();
                 let limit = max_chars(max_answer_chars);
-                if full.chars().count() <= limit {
-                    return Ok(full);
-                }
-                let total_dirs = dirs.len();
-                let total_files = files.len();
-                let build = |allow: usize| -> String {
-                    let d_take = total_dirs.min(allow);
-                    let f_take = total_files.min(allow.saturating_sub(d_take));
-                    let truncated = d_take < total_dirs || f_take < total_files;
-                    let mut obj = Map::new();
-                    obj.insert("dirs".to_string(), json!(dirs[..d_take]));
-                    obj.insert("files".to_string(), json!(files[..f_take]));
-                    if truncated {
-                        obj.insert("truncated".to_string(), json!(true));
-                        obj.insert("total_dirs".to_string(), json!(total_dirs));
-                        obj.insert("total_files".to_string(), json!(total_files));
-                        obj.insert(
-                            "message".to_string(),
-                            json!(format!(
-                                "list_dir result truncated to fit max_answer_chars={limit} ({total_dirs} dirs, {total_files} files total). Use a narrower relative_path or raise max_answer_chars."
-                            )),
-                        );
-                    }
-                    Value::Object(obj).to_string()
-                };
-                let mut allow = total_dirs + total_files;
-                loop {
-                    let candidate = build(allow);
-                    if allow == 0 || candidate.chars().count() <= limit {
-                        return Ok(candidate);
-                    }
-                    allow = if allow == 1 { 0 } else { allow / 2 };
-                }
+                Ok(format_list_dir(&dirs, &files, limit))
             }
             Err(e) => Ok(json!({"error": e.to_string(), "project_root": p.root}).to_string()),
         }
@@ -4193,6 +4160,79 @@ fn push_json_string(out: &mut String, s: &str) {
     out.push_str(&serde_json::to_string(s).expect("serializing a string cannot fail"));
 }
 
+/// Render a list_dir result exactly as the old serde_json::Value build
+/// did, but in one pass: per-entry serialized char counts are summed
+/// once into prefix sums, the halving loop is simulated arithmetically
+/// (each candidate's exact char count is O(1)), and only the winning
+/// candidate is streamed into a single String.
+fn format_list_dir(dirs: &[String], files: &[String], limit: usize) -> String {
+    fn prefix_sums(items: &[String]) -> Vec<usize> {
+        let mut pref = Vec::with_capacity(items.len() + 1);
+        pref.push(0);
+        for (i, s) in items.iter().enumerate() {
+            let prev = pref[i];
+            pref.push(prev + json_string_chars(s) + usize::from(i > 0));
+        }
+        pref
+    }
+    let dirs_pref = prefix_sums(dirs);
+    let files_pref = prefix_sums(files);
+    let total_dirs = dirs.len();
+    let total_files = files.len();
+    // ASCII skeletons; byte length == char count.
+    const OPEN: &str = "{\"dirs\":[";
+    const MID: &str = "],\"files\":[";
+    let message = format!(
+        "list_dir result truncated to fit max_answer_chars={limit} ({total_dirs} dirs, {total_files} files total). Use a narrower relative_path or raise max_answer_chars."
+    );
+    let truncated_tail = format!(
+        "],\"truncated\":true,\"total_dirs\":{total_dirs},\"total_files\":{total_files},\"message\":"
+    );
+    let candidate_chars = |d_take: usize, f_take: usize, truncated: bool| -> usize {
+        let mut n = OPEN.len() + dirs_pref[d_take] + MID.len() + files_pref[f_take];
+        if truncated {
+            n += truncated_tail.len() + json_string_chars(&message) + 1; // closing }
+        } else {
+            n += 2; // ]}
+        }
+        n
+    };
+    let total = total_dirs + total_files;
+    let mut allow = total;
+    let (d_take, f_take, truncated) = loop {
+        let d_take = total_dirs.min(allow);
+        let f_take = total_files.min(allow.saturating_sub(d_take));
+        let truncated = d_take < total_dirs || f_take < total_files;
+        if allow == 0 || candidate_chars(d_take, f_take, truncated) <= limit {
+            break (d_take, f_take, truncated);
+        }
+        allow = if allow == 1 { 0 } else { allow / 2 };
+    };
+    let mut out = String::with_capacity(candidate_chars(d_take, f_take, truncated));
+    out.push_str(OPEN);
+    for (i, s) in dirs[..d_take].iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, s);
+    }
+    out.push_str(MID);
+    for (i, s) in files[..f_take].iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, s);
+    }
+    if truncated {
+        out.push_str(&truncated_tail);
+        push_json_string(&mut out, &message);
+        out.push('}');
+    } else {
+        out.push_str("]}");
+    }
+    out
+}
+
 /// Render search hits grouped by file (first-seen order), exactly as the
 /// old serde_json::Value object did, but in one linear pass: a hash index
 /// replaces per-hit linear scans, the JSON text is streamed into a single
@@ -4774,6 +4814,89 @@ mod tests {
         assert_eq!(v["total_files"], 30);
         assert_eq!(v["files"].as_array().unwrap().len(), 0);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn format_list_dir_matches_old_serde_build() {
+        fn old(dirs: &[String], files: &[String], limit: usize) -> String {
+            let total_dirs = dirs.len();
+            let total_files = files.len();
+            let build = |allow: usize| -> String {
+                let d_take = total_dirs.min(allow);
+                let f_take = total_files.min(allow.saturating_sub(d_take));
+                let truncated = d_take < total_dirs || f_take < total_files;
+                let mut obj = Map::new();
+                obj.insert("dirs".to_string(), json!(dirs[..d_take]));
+                obj.insert("files".to_string(), json!(files[..f_take]));
+                if truncated {
+                    obj.insert("truncated".to_string(), json!(true));
+                    obj.insert("total_dirs".to_string(), json!(total_dirs));
+                    obj.insert("total_files".to_string(), json!(total_files));
+                    obj.insert(
+                        "message".to_string(),
+                        json!(format!(
+                            "list_dir result truncated to fit max_answer_chars={limit} ({total_dirs} dirs, {total_files} files total). Use a narrower relative_path or raise max_answer_chars."
+                        )),
+                    );
+                }
+                Value::Object(obj).to_string()
+            };
+            let mut allow = total_dirs + total_files;
+            loop {
+                let candidate = build(allow);
+                if allow == 0 || candidate.chars().count() <= limit {
+                    return candidate;
+                }
+                allow = if allow == 1 { 0 } else { allow / 2 };
+            }
+        }
+        let many_files: Vec<String> = (0..300).map(|i| format!("file_{i:03}.txt")).collect();
+        let many_dirs: Vec<String> = (0..40).map(|i| format!("dir_{i:02}")).collect();
+        let cases: Vec<(Vec<String>, Vec<String>)> = vec![
+            (vec![], vec![]),
+            (vec![], vec!["a.txt".to_string()]),
+            (vec!["onlydir".to_string()], vec![]),
+            (
+                vec!["d1".to_string(), "d2".to_string()],
+                vec!["f1.txt".to_string()],
+            ),
+            (
+                vec!["Türkçe-dizin".to_string(), "emoji-\u{1f600}".to_string()],
+                vec![
+                    "quote\"file.txt".to_string(),
+                    "back\\slash.txt".to_string(),
+                    "ctl\u{1}char.txt".to_string(),
+                    "new\nline.txt".to_string(),
+                ],
+            ),
+            (many_dirs.clone(), many_files.clone()),
+            (vec![], many_files.clone()),
+            (many_dirs, vec![]),
+        ];
+        for (dirs, files) in &cases {
+            let full_chars = old(dirs, files, usize::MAX).chars().count();
+            for limit in [
+                0usize,
+                1,
+                10,
+                160,
+                200,
+                500,
+                2000,
+                full_chars.saturating_sub(1),
+                full_chars,
+                full_chars + 1,
+                usize::MAX,
+            ] {
+                assert_eq!(
+                    format_list_dir(dirs, files, limit),
+                    old(dirs, files, limit),
+                    "dirs={} files={} limit={limit}",
+                    dirs.len(),
+                    files.len()
+                );
+            }
+        }
     }
 
     #[tokio::test]
