@@ -104,6 +104,21 @@ Dil sunucuları binary'ye gömülü değildir; kullanacağınız dilin sunucusun
 
 Java desteği yoktur.
 
+### OpenCode kurulumu
+
+FastFind'i OpenCode'un tüm ana ve alt ajanlarında her projede varsayılan ve zorunlu araç yapmak için:
+
+```bash
+fastfind install
+```
+
+Komut iki dosyayı hazırlar (ikisi de idempotenttir; ikinci çalıştırma bir şey eklemez):
+
+- `~/.config/opencode/opencode.jsonc`: `mcp.servers.fastfind` girişini (`<fastfind yolu> start-mcp-server --project-from-cwd`) yoksa ekler. Giriş varsa veya diğer ayarlar/yorumlar varsa onlara dokunmaz; write atomik yapılır ve bozuk JSONC'de dosya değiştirilmez.
+- `~/.config/opencode/AGENTS.md`: tüm ana ve alt ajanlar için mecburi FastFind kuralını yoksa ekler; mevcut içeriği korur.
+
+`HOME` ortam değişkeni dikkate alınır, böylece kurulum geçici bir dizinde de denenebilir. Gerekirse `opencode.jsonc` içindeki FastFind girişini `--project` veya `environment` ayarlarıyla elle özelleştirebilirsiniz; kurulum mevcut girişi ezmez.
+
 ## MCP istemci yapılandırması
 
 ```json
@@ -216,6 +231,7 @@ src/
   fsutil.rs    Yürüme, ignore kuralları, arama, dosya listeleme
   edits.rs     Metin/konum dönüşümleri, workspace edit uygulama
   project.rs   `.serena/project.yml` ve bellek yönetimi
+  install.rs   OpenCode genel ayarı ve AGENTS.md kurulumu
 scripts/       TypeScript, Rust ve daemon uçtan uca testleri
 ```
 

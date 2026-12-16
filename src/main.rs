@@ -4,6 +4,7 @@ mod daemon;
 mod edits;
 mod engine;
 mod fsutil;
+mod install;
 mod lsp;
 mod mcp;
 mod project;
@@ -18,7 +19,7 @@ use crate::engine::Engine;
 
 fn print_help() {
     println!(
-        "FastFind (FF) {} - fast semantic code toolkit over LSP (MCP server)\n\nUSAGE:\n  fastfind [start-mcp-server] [--project <PATH>] [--project-from-cwd]\n  ff [start-mcp-server] [--project <PATH>] [--project-from-cwd]\n    (FF shortcut: identical to fastfind)\n\nOPTIONS:\n  -p, --project <PATH>   Project directory to activate (default: current directory)\n      --project-from-cwd Use the current working directory as project\n  -V, --version          Print version\n  -h, --help             Print this help\n\nThe server speaks MCP over stdio (newline-delimited JSON-RPC).",
+        "FastFind (FF) {} - fast semantic code toolkit over LSP (MCP server)\n\nUSAGE:\n  fastfind [start-mcp-server] [--project <PATH>] [--project-from-cwd]\n  ff [start-mcp-server] [--project <PATH>] [--project-from-cwd]\n    (FF shortcut: identical to fastfind)\n  fastfind install\n    Install FastFind into global OpenCode config (~/.config/opencode)\n    as the mandatory MCP tool for all primary and subagents\n\nOPTIONS:\n  -p, --project <PATH>   Project directory to activate (default: current directory)\n      --project-from-cwd Use the current working directory as project\n  -V, --version          Print version\n  -h, --help             Print this help\n\nThe server speaks MCP over stdio (newline-delimited JSON-RPC).",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -80,6 +81,13 @@ fn parse_args() -> Result<Option<PathBuf>> {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("install") {
+        if let Err(e) = install::run() {
+            eprintln!("fastfind: install failed: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(unix)]
     if std::env::args().nth(1).as_deref() == Some("__mcp-daemon") {
         if let Err(e) = daemon::run_daemon_from_args().await {
