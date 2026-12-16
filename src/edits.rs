@@ -18,9 +18,14 @@ pub fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
-/// Convert an LSP (line, UTF-16 character) position to a byte offset. Out-of-range values are clamped.
-pub fn position_to_byte(text: &str, line: u32, character: u32) -> usize {
-    let starts = line_starts(text);
+/// Convert an LSP (line, UTF-16 character) position to a byte offset using precomputed starts.
+/// Out-of-range values are clamped, matching position_to_byte.
+pub fn position_to_byte_with_starts(
+    text: &str,
+    starts: &[usize],
+    line: u32,
+    character: u32,
+) -> usize {
     let line_idx = line as usize;
     let Some(&start) = starts.get(line_idx) else {
         return text.len();
@@ -42,9 +47,47 @@ pub fn position_to_byte(text: &str, line: u32, character: u32) -> usize {
     start + off
 }
 
-/// Convert a byte offset to an LSP (line, UTF-16 character) position.
-pub fn byte_to_position(text: &str, byte: usize) -> (u32, u32) {
-    let starts = line_starts(text);
+/// Convert an LSP (line, UTF-16 character) position to a byte offset. Out-of-range values are clamped.
+/// Scans only up to the target line instead of indexing the whole text on every call.
+pub fn position_to_byte(text: &str, line: u32, character: u32) -> usize {
+    let target = line as usize;
+    let mut line_idx = 0usize;
+    let mut start = 0usize;
+    if target > 0 {
+        let mut found = false;
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_idx += 1;
+                if line_idx == target {
+                    start = i + 1;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return text.len();
+        }
+    }
+    let end = text[start..]
+        .find('\n')
+        .map(|p| start + p)
+        .unwrap_or(text.len());
+    let seg = &text[start..end];
+    let mut units: u32 = 0;
+    let mut off = 0usize;
+    for ch in seg.chars() {
+        if units >= character {
+            return start + off;
+        }
+        units += ch.len_utf16() as u32;
+        off += ch.len_utf8();
+    }
+    start + off
+}
+
+/// Convert a byte offset to an LSP (line, UTF-16 character) position using precomputed starts.
+pub fn byte_to_position_with_starts(text: &str, starts: &[usize], byte: usize) -> (u32, u32) {
     let b = byte.min(text.len());
     let line_idx = starts.partition_point(|&s| s <= b).saturating_sub(1);
     let line_start = starts[line_idx];
@@ -55,10 +98,54 @@ pub fn byte_to_position(text: &str, byte: usize) -> (u32, u32) {
     (line_idx as u32, col)
 }
 
-pub fn range_to_bytes(text: &str, range: &LspRange) -> (usize, usize) {
-    let s = position_to_byte(text, range.start_line, range.start_char);
-    let e = position_to_byte(text, range.end_line, range.end_char);
+/// Convert a byte offset to an LSP (line, UTF-16 character) position.
+/// Scans only up to byte instead of indexing the whole text on every call.
+pub fn byte_to_position(text: &str, byte: usize) -> (u32, u32) {
+    let b = byte.min(text.len());
+    let mut line_idx = 0u32;
+    let mut line_start = 0usize;
+    for (i, byte_ch) in text.as_bytes()[..b].iter().enumerate() {
+        if *byte_ch == b'\n' {
+            line_idx += 1;
+            line_start = i + 1;
+        }
+    }
+    let col: u32 = text[line_start..b]
+        .chars()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
+    (line_idx, col)
+}
+
+/// Line starts up to (and including) one past max_line, stopping early.
+fn line_starts_up_to(text: &str, max_line: usize) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in text.bytes().enumerate() {
+        if starts.len() > max_line + 1 {
+            break;
+        }
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+/// Convert an LSP range to byte offsets using precomputed starts (one indexing pass for many ranges).
+pub fn range_to_bytes_with_starts(
+    text: &str,
+    starts: &[usize],
+    range: &LspRange,
+) -> (usize, usize) {
+    let s = position_to_byte_with_starts(text, starts, range.start_line, range.start_char);
+    let e = position_to_byte_with_starts(text, starts, range.end_line, range.end_char);
     if e >= s { (s, e) } else { (s, s) }
+}
+
+pub fn range_to_bytes(text: &str, range: &LspRange) -> (usize, usize) {
+    let max_line = range.start_line.max(range.end_line) as usize;
+    let starts = line_starts_up_to(text, max_line);
+    range_to_bytes_with_starts(text, &starts, range)
 }
 
 /// Apply (start, end, replacement) byte edits after validating bounds,
@@ -295,6 +382,7 @@ fn apply_text_edits_to_uri(
     let path = edit_uri_within_root(root, uri, true)?;
     let text =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let starts = line_starts(&text);
     let mut byte_edits: Vec<(usize, usize, String)> = Vec::new();
     for e in arr {
         let Some(range) = e.get("range") else {
@@ -308,7 +396,7 @@ fn apply_text_edits_to_uri(
             end_line: end.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
             end_char: end.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         };
-        let (start_byte, end_byte) = range_to_bytes(&text, &lsp_range);
+        let (start_byte, end_byte) = range_to_bytes_with_starts(&text, &starts, &lsp_range);
         let new_text = e
             .get("newText")
             .and_then(|v| v.as_str())
@@ -491,6 +579,65 @@ mod tests {
         assert_eq!(position_to_byte(text, 0, 4), 6);
         assert_eq!(position_to_byte(text, 1, 1), 8);
         assert_eq!(position_to_byte(text, 99, 0), text.len());
+    }
+
+    #[test]
+    fn range_to_bytes_unicode_reversed_and_clamped() {
+        let text = "a\u{1f600}b\nxyz\n\u{1f600}q";
+        let range = LspRange {
+            start_line: 0,
+            start_char: 1,
+            end_line: 1,
+            end_char: 1,
+        };
+        // start: after 'a' (1 unit) -> byte 1; end line1 char1 -> byte of 'y'+1
+        assert_eq!(range_to_bytes(text, &range), (1, 8));
+        // reversed range collapses to start
+        let rev = LspRange {
+            start_line: 1,
+            start_char: 2,
+            end_line: 0,
+            end_char: 0,
+        };
+        let (s, e) = range_to_bytes(text, &rev);
+        assert_eq!(s, e);
+        assert_eq!(s, position_to_byte(text, 1, 2));
+        // out-of-range lines clamp to text end
+        let far = LspRange {
+            start_line: 99,
+            start_char: 0,
+            end_line: 100,
+            end_char: 5,
+        };
+        assert_eq!(range_to_bytes(text, &far), (text.len(), text.len()));
+        // with_starts agrees with range_to_bytes on every line pair sample
+        let starts = line_starts(text);
+        for sl in 0..3u32 {
+            for el in 0..3u32 {
+                let rr = LspRange {
+                    start_line: sl,
+                    start_char: 1,
+                    end_line: el,
+                    end_char: 2,
+                };
+                assert_eq!(
+                    range_to_bytes_with_starts(text, &starts, &rr),
+                    range_to_bytes(text, &rr),
+                    "sl={sl} el={el}"
+                );
+                assert_eq!(
+                    byte_to_position_with_starts(text, &starts, position_to_byte(text, sl, 1)),
+                    byte_to_position(text, position_to_byte(text, sl, 1))
+                );
+            }
+        }
+        // byte_to_position round-trip on a mid-line offset
+        assert_eq!(byte_to_position(text, 8), (1, 1));
+        assert_eq!(byte_to_position(text, 0), (0, 0));
+        assert_eq!(
+            byte_to_position(text, usize::MAX),
+            byte_to_position(text, text.len())
+        );
     }
 
     #[test]
