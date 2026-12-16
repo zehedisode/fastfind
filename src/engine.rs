@@ -2345,9 +2345,23 @@ impl Engine {
             },
             Err(e) => return Err(e),
         };
+        let limit = max_chars(max_answer_chars);
         let mut items: Vec<Value> = Vec::new();
         let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
         let mut summary: Vec<(String, Vec<String>)> = Vec::new();
+        let mut summary_index: HashMap<String, usize> = HashMap::new();
+        // Hover info is deferred until the no-info size fits: info only
+        // adds chars, so once the tracked size passes limit the answer
+        // is the shortened summary and every hover would be discarded.
+        // The loop then only completes summary (name paths still need
+        // the per-file symbols), skipping object building and hovers.
+        // Source text is read only for the no-symbol fallback and the
+        // deferred hover pass, not once per location up front.
+        let mut info_targets: Vec<(usize, PathBuf, u32, u32)> = Vec::new();
+        let mut full_buf = String::from("[");
+        let mut est_chars: usize = 1;
+        let mut streamed: usize = 0;
+        let mut over_limit = false;
         for (loc_path, loc_range) in locations {
             let Some(loc_path) = canonical_within_root(&p.root, &loc_path) else {
                 continue;
@@ -2356,7 +2370,6 @@ impl Engine {
             if !seen.insert((rel.clone(), loc_range.start_line, loc_range.start_char)) {
                 continue;
             }
-            let src_text = fs::read_to_string(&loc_path).unwrap_or_default();
             let nodes = st
                 .document_symbols_file(&loc_path)
                 .await
@@ -2374,6 +2387,7 @@ impl Engine {
                     if !include_kinds_ok(1, include_kinds, exclude_kinds) {
                         continue;
                     }
+                    let src_text = fs::read_to_string(&loc_path).unwrap_or_default();
                     let lines = edits::split_display_lines(&src_text);
                     (
                         loc_path
@@ -2390,6 +2404,10 @@ impl Engine {
                     )
                 }
             };
+            summary_push(&mut summary, &mut summary_index, &rel, &np);
+            if over_limit {
+                continue;
+            }
             let mut obj = Map::new();
             obj.insert("name_path".to_string(), json!(np));
             obj.insert("kind".to_string(), json!(symbols::symbol_kind_name(kind)));
@@ -2398,29 +2416,38 @@ impl Engine {
                 "body_location".to_string(),
                 json!({"start_line": rng.start_line, "end_line": rng.end_line}),
             );
-            if include_info
-                && let Some(info) = hover_info(
-                    &st,
-                    &loc_path,
-                    &src_text,
+            let dict = Value::Object(obj);
+            stream_result_piece(&mut full_buf, &mut est_chars, &mut streamed, &dict);
+            if include_info {
+                info_targets.push((
+                    items.len(),
+                    loc_path.clone(),
                     loc_range.start_line,
                     loc_range.start_char,
-                )
-                .await
-            {
-                obj.insert("info".to_string(), json!(info));
+                ));
+                items.push(dict);
             }
-            if let Some(entry) = summary.iter_mut().find(|(r, _)| r == &rel) {
-                entry.1.push(np);
-            } else {
-                summary.push((rel.clone(), vec![np]));
+            if est_chars + 1 > limit {
+                over_limit = true;
             }
-            items.push(Value::Object(obj));
         }
-        let full = Value::Array(items).to_string();
-        let limit = max_chars(max_answer_chars);
-        if full.chars().count() <= limit {
-            return Ok(full);
+        if !over_limit && info_targets.is_empty() {
+            full_buf.push(']');
+            return Ok(full_buf);
+        }
+        if !over_limit {
+            for (idx, loc_path, line, ch) in info_targets {
+                let src_text = fs::read_to_string(&loc_path).unwrap_or_default();
+                if let Some(info) = hover_info(&st, &loc_path, &src_text, line, ch).await
+                    && let Some(obj) = items.get_mut(idx).and_then(|v| v.as_object_mut())
+                {
+                    obj.insert("info".to_string(), json!(info));
+                }
+            }
+            let full = Value::Array(items).to_string();
+            if full.chars().count() <= limit {
+                return Ok(full);
+            }
         }
         let mut short_map = Map::new();
         for (rel, paths) in &summary {
@@ -2504,7 +2531,18 @@ impl Engine {
             }
             Err(e) => return Err(e),
         };
+        let limit = max_chars(max_answer_chars);
         let mut items: Vec<Value> = Vec::new();
+        // Same deferred-hover / early-cutoff pattern as
+        // find_implementations: source text is read only in the hover
+        // pass, and once the tracked no-info size passes limit the loop
+        // only counts kind-passing items for the "Found N" fallback.
+        let mut info_targets: Vec<(usize, PathBuf, u32, u32)> = Vec::new();
+        let mut full_buf = String::from("[");
+        let mut est_chars: usize = 1;
+        let mut streamed: usize = 0;
+        let mut over_limit = false;
+        let mut count: usize = 0;
         for item in feed {
             let Some(uri) = item.get("uri").and_then(|u| u.as_str()) else {
                 continue;
@@ -2551,7 +2589,6 @@ impl Engine {
                 .pointer("/selectionRange/start/character")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(rng.start_char as u64) as u32;
-            let src_text = fs::read_to_string(&path).unwrap_or_default();
             let nodes = st.document_symbols_file(&path).await.unwrap_or_default();
             let found = symbols::deepest_containing(&nodes, sel_start_line, sel_start_char);
             let (np, kind, body_range) = match found {
@@ -2559,6 +2596,10 @@ impl Engine {
                 None => (name, item_kind, rng),
             };
             if !include_kinds_ok(kind, include_kinds, exclude_kinds) {
+                continue;
+            }
+            count += 1;
+            if over_limit {
                 continue;
             }
             let mut obj = Map::new();
@@ -2569,21 +2610,35 @@ impl Engine {
                 "body_location".to_string(),
                 json!({"start_line": body_range.start_line, "end_line": body_range.end_line}),
             );
-            if include_info
-                && let Some(info) =
-                    hover_info(&st, &path, &src_text, sel_start_line, sel_start_char).await
-            {
-                obj.insert("info".to_string(), json!(info));
+            let dict = Value::Object(obj);
+            stream_result_piece(&mut full_buf, &mut est_chars, &mut streamed, &dict);
+            if include_info {
+                info_targets.push((items.len(), path.clone(), sel_start_line, sel_start_char));
+                items.push(dict);
             }
-            items.push(Value::Object(obj));
+            if est_chars + 1 > limit {
+                over_limit = true;
+            }
         }
-        let item_count = items.len();
-        let full = Value::Array(items).to_string();
-        let limit = max_chars(max_answer_chars);
-        if full.chars().count() > limit {
-            return Ok(format!("Found {item_count} related types."));
+        if !over_limit && info_targets.is_empty() {
+            full_buf.push(']');
+            return Ok(full_buf);
         }
-        Ok(full)
+        if !over_limit {
+            for (idx, path, line, ch) in info_targets {
+                let src_text = fs::read_to_string(&path).unwrap_or_default();
+                if let Some(info) = hover_info(&st, &path, &src_text, line, ch).await
+                    && let Some(obj) = items.get_mut(idx).and_then(|v| v.as_object_mut())
+                {
+                    obj.insert("info".to_string(), json!(info));
+                }
+            }
+            let full = Value::Array(items).to_string();
+            if full.chars().count() <= limit {
+                return Ok(full);
+            }
+        }
+        Ok(format!("Found {count} related types."))
     }
 
     pub async fn find_declaration(
@@ -3597,6 +3652,25 @@ fn json_string_chars(s: &str) -> usize {
         };
     }
     n
+}
+
+/// Append one result object to the streaming JSON array buffer,
+/// tracking the exact serialized char count (est_chars starts at 1
+/// for "["; the caller adds 1 for the closing "]") so the limit
+/// cutoff decision is exact without serializing the whole array.
+fn stream_result_piece(
+    full_buf: &mut String,
+    est_chars: &mut usize,
+    streamed: &mut usize,
+    dict: &Value,
+) {
+    let piece = dict.to_string();
+    if *streamed > 0 {
+        full_buf.push(',');
+    }
+    full_buf.push_str(&piece);
+    *streamed += 1;
+    *est_chars += piece.chars().count() + usize::from(*streamed > 1);
 }
 
 /// Append to the per-file summary (first-seen file order) via a hash
@@ -4745,6 +4819,27 @@ mod tests {
             counts
         );
         assert_eq!(format_reference_items(&items, 10), "Found 5 references.");
+    }
+
+    #[test]
+    fn stream_result_piece_matches_array_serialization() {
+        let dicts = vec![
+            json!({"name_path": "A", "kind": "Class", "relative_path": "src/a.ts", "body_location": {"start_line": 1, "end_line": 3}}),
+            json!({"name_path": "B/çç", "kind": "Method", "relative_path": "src/b.ts", "body_location": {"start_line": 4, "end_line": 9}}),
+            json!({"name_path": "C", "kind": "Function", "relative_path": "src/c.ts", "body_location": {"start_line": 0, "end_line": 0}}),
+        ];
+        let mut full_buf = String::from("[");
+        let mut est_chars: usize = 1;
+        let mut streamed: usize = 0;
+        for (i, dict) in dicts.iter().enumerate() {
+            stream_result_piece(&mut full_buf, &mut est_chars, &mut streamed, dict);
+            // The caller-side cutoff test is est_chars + 1 > limit, so
+            // the estimate must be exact at every prefix, not just total.
+            let expected = Value::Array(dicts[..=i].to_vec()).to_string();
+            assert_eq!(est_chars + 1, expected.chars().count(), "prefix {i}");
+        }
+        full_buf.push(']');
+        assert_eq!(full_buf, Value::Array(dicts).to_string());
     }
 
     #[test]
