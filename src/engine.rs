@@ -3295,49 +3295,27 @@ impl Engine {
         let limit = max_chars(max_answer_chars);
         let by_file = group_occurrences_by_file(&selected, &affected_files);
         if dry_run {
-            let mut preview = format!(
-                "{header} DRY RUN - no changes were applied.\nRe-issue with dry_run=False to replace all of them, or additionally pass occurrence_ids with the ids of the occurrences to replace."
-            );
+            // Stop building the preview (and the compact fallback) as
+            // soon as they pass the limit instead of allocating the
+            // whole text only to throw it away.
+            if let Some(preview) = build_dry_run_preview(&header, &by_file, limit) {
+                return Ok(preview);
+            }
+            if let Some(candidate) = build_compact_occurrence_list(&header, &selected, limit) {
+                return Ok(candidate);
+            }
+            let mut counts = Map::new();
             for (path, occs) in &by_file {
-                preview.push_str(&format!("\n\n{path} ({} occurrence(s)):", occs.len()));
-                for o in occs {
-                    let location = if o.start_line == o.end_line {
-                        format!("line {}", o.start_line)
-                    } else {
-                        format!("lines {}-{}", o.start_line, o.end_line)
-                    };
-                    preview.push_str(&format!("\n  [{}] {location}", o.id));
-                    for l in o.matched.split('\n') {
-                        preview.push_str(&format!("\n- {l}"));
-                    }
-                    for l in o.replacement.split('\n') {
-                        preview.push_str(&format!("\n+ {l}"));
-                    }
-                }
+                counts.insert(path.clone(), json!(occs.len()));
             }
-            if preview.chars().count() > limit {
-                let mut lines = vec![header.clone()];
-                for o in &selected {
-                    lines.push(format!("  [{}] line {}", o.id, o.start_line));
-                }
-                let candidate = lines.join("\n");
-                if candidate.chars().count() <= limit {
-                    return Ok(candidate);
-                }
-                let mut counts = Map::new();
-                for (path, occs) in &by_file {
-                    counts.insert(path.clone(), json!(occs.len()));
-                }
-                let candidate = format!(
-                    "{header}\nOccurrence counts per file:\n{}",
-                    Value::Object(counts)
-                );
-                if candidate.chars().count() <= limit {
-                    return Ok(candidate);
-                }
-                return Ok(header);
+            let candidate = format!(
+                "{header}\nOccurrence counts per file:\n{}",
+                Value::Object(counts)
+            );
+            if candidate.chars().count() <= limit {
+                return Ok(candidate);
             }
-            return Ok(preview);
+            return Ok(header);
         }
         // Tüm dosyaların yeni içeriğini önce doğrula, sonra yaz.
         let mut prepared: Vec<(String, PathBuf, String, usize)> = Vec::new();
@@ -3552,6 +3530,104 @@ struct Occurrence {
     end_char: u32,
     matched: String,
     replacement: String,
+}
+
+/// Append `chunk` only while the running char count stays within
+/// `limit`; returns false (without appending) when it would exceed.
+fn push_limited(out: &mut String, chars: &mut usize, chunk: &str, limit: usize) -> bool {
+    let n = if chunk.is_ascii() {
+        chunk.len()
+    } else {
+        chunk.chars().count()
+    };
+    if *chars + n > limit {
+        return false;
+    }
+    out.push_str(chunk);
+    *chars += n;
+    true
+}
+
+/// Full dry-run preview, or None as soon as it would exceed `limit`
+/// chars. Building the whole preview first and discarding it past the
+/// limit wasted most of the dry-run time on large match sets.
+fn build_dry_run_preview(
+    header: &str,
+    by_file: &[(String, Vec<&Occurrence>)],
+    limit: usize,
+) -> Option<String> {
+    let mut preview = format!(
+        "{header} DRY RUN - no changes were applied.\nRe-issue with dry_run=False to replace all of them, or additionally pass occurrence_ids with the ids of the occurrences to replace."
+    );
+    let mut chars = preview.chars().count();
+    if chars > limit {
+        return None;
+    }
+    for (path, occs) in by_file {
+        if !push_limited(
+            &mut preview,
+            &mut chars,
+            &format!("\n\n{path} ({} occurrence(s)):", occs.len()),
+            limit,
+        ) {
+            return None;
+        }
+        for o in occs {
+            let location = if o.start_line == o.end_line {
+                format!("line {}", o.start_line)
+            } else {
+                format!("lines {}-{}", o.start_line, o.end_line)
+            };
+            if !push_limited(
+                &mut preview,
+                &mut chars,
+                &format!("\n  [{}] {location}", o.id),
+                limit,
+            ) {
+                return None;
+            }
+            for l in o.matched.split('\n') {
+                if !push_limited(&mut preview, &mut chars, "\n- ", limit)
+                    || !push_limited(&mut preview, &mut chars, l, limit)
+                {
+                    return None;
+                }
+            }
+            for l in o.replacement.split('\n') {
+                if !push_limited(&mut preview, &mut chars, "\n+ ", limit)
+                    || !push_limited(&mut preview, &mut chars, l, limit)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(preview)
+}
+
+/// Compact one-line-per-occurrence fallback; None as soon as it would
+/// exceed `limit` chars (the caller then falls back to per-file counts).
+fn build_compact_occurrence_list(
+    header: &str,
+    selected: &[&Occurrence],
+    limit: usize,
+) -> Option<String> {
+    let mut out = header.to_string();
+    let mut chars = out.chars().count();
+    if chars > limit {
+        return None;
+    }
+    for o in selected {
+        if !push_limited(
+            &mut out,
+            &mut chars,
+            &format!("\n  [{}] line {}", o.id, o.start_line),
+            limit,
+        ) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn group_occurrences_by_file<'a>(
@@ -4287,6 +4363,74 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("$!2"), "{err:#}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "foo bar\n");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dry_run_preview_limits_by_chars_not_bytes() {
+        let mk = |id: &str, sl: u32, el: u32, matched: &str, repl: &str| Occurrence {
+            id: id.to_string(),
+            rel: "a.ts".to_string(),
+            start: 0,
+            end: 3,
+            start_line: sl,
+            start_char: 0,
+            end_line: el,
+            end_char: 3,
+            matched: matched.to_string(),
+            replacement: repl.to_string(),
+        };
+        // é is 2 bytes but 1 char: limits count chars, so a preview
+        // whose byte length exceeds the limit still fits.
+        let occs = [
+            mk("a:0@1", 0, 0, "éé", "x\ny"),
+            mk("a:1@2", 2, 4, "foo", "bar"),
+        ];
+        let by_file = vec![("a.ts".to_string(), occs.iter().collect::<Vec<_>>())];
+        let header = "Found 2 occurrence(s) in 1 file(s).";
+        let full = build_dry_run_preview(header, &by_file, usize::MAX).unwrap();
+        let expected = format!(
+            "{header} DRY RUN - no changes were applied.\nRe-issue with dry_run=False to replace all of them, or additionally pass occurrence_ids with the ids of the occurrences to replace.\n\na.ts (2 occurrence(s)):\n  [a:0@1] line 0\n- éé\n+ x\n+ y\n  [a:1@2] lines 2-4\n- foo\n+ bar"
+        );
+        assert_eq!(full, expected);
+        let nchars = full.chars().count();
+        assert!(
+            full.len() > nchars,
+            "unicode fixture must differ in bytes/chars"
+        );
+        assert_eq!(
+            build_dry_run_preview(header, &by_file, nchars).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(build_dry_run_preview(header, &by_file, nchars - 1), None);
+        // Compact fallback: exact boundary behaviour too.
+        let refs: Vec<&Occurrence> = occs.iter().collect();
+        let compact = build_compact_occurrence_list(header, &refs, usize::MAX).unwrap();
+        assert_eq!(
+            compact,
+            format!("{header}\n  [a:0@1] line 0\n  [a:1@2] line 2")
+        );
+        let cn = compact.chars().count();
+        assert_eq!(
+            build_compact_occurrence_list(header, &refs, cn).as_deref(),
+            Some(compact.as_str())
+        );
+        assert_eq!(build_compact_occurrence_list(header, &refs, cn - 1), None);
+        // Header alone over the limit: both degrade to None immediately.
+        assert_eq!(build_dry_run_preview(header, &by_file, 1), None);
+        assert_eq!(build_compact_occurrence_list(header, &refs, 1), None);
+    }
+
+    #[tokio::test]
+    async fn replace_in_files_dry_run_tiny_limit_returns_header_only() {
+        let root = test_temp_dir("rifdrylimit");
+        fs::write(root.join("a.txt"), "foo foo foo\n").unwrap();
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let out = engine
+            .replace_in_files("foo", "bar", "literal", "", "", "", true, None, -1, 5)
+            .await
+            .unwrap();
+        assert_eq!(out, "Found 3 occurrence(s) in 1 file(s).");
         fs::remove_dir_all(&root).unwrap();
     }
 
