@@ -1,5 +1,6 @@
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::edits::{range_to_bytes, range_to_bytes_with_starts};
 
@@ -398,15 +399,36 @@ struct Best<'a> {
     path: Vec<(&'a [SymbolNode], usize)>,
 }
 
+/// Overload index of one sibling in a single pass over its group:
+/// counts the same-name total and how many same-name siblings precede
+/// it at once (the two scans this replaces cost ~1.5 passes).
+fn overload_index_of(nodes: &[SymbolNode], idx: usize) -> Option<usize> {
+    let name = &nodes[idx].name;
+    let mut total = 0usize;
+    let mut seen = 0usize;
+    for (i, n) in nodes.iter().enumerate() {
+        if n.name == *name {
+            total += 1;
+            if i < idx {
+                seen += 1;
+            }
+        }
+    }
+    if total > 1 { Some(seen) } else { None }
+}
+
 fn finish_best<'a>(best: Option<Best<'a>>) -> Option<FoundSymbol<'a>> {
+    finish_best_with(best, overload_index_of)
+}
+
+fn finish_best_with<'a>(
+    best: Option<Best<'a>>,
+    overload_of: impl Fn(&[SymbolNode], usize) -> Option<usize>,
+) -> Option<FoundSymbol<'a>> {
     best.map(|b| {
         let mut components: Vec<(&str, Option<usize>)> = Vec::with_capacity(b.path.len());
         for (nodes, idx) in b.path {
-            let name = &nodes[idx].name;
-            let total = nodes.iter().filter(|n| n.name == *name).count();
-            let seen = nodes[..idx].iter().filter(|n| n.name == *name).count();
-            let overload_idx = if total > 1 { Some(seen) } else { None };
-            components.push((name.as_str(), overload_idx));
+            components.push((nodes[idx].name.as_str(), overload_of(nodes, idx)));
         }
         let name_path = name_path_of(&components);
         FoundSymbol {
@@ -474,6 +496,14 @@ pub fn deepest_containing<'a>(
 /// does not satisfy the invariants; callers fall back to the scan.
 pub struct ContainingIndex {
     roots: Arc<Vec<SymbolNode>>,
+    /// Lazily filled overload index per node on a best path, keyed by
+    /// node address (nodes are owned by the roots Arc, so addresses
+    /// stay valid for this index's lifetime). Repeated queries landing
+    /// in the same owner - many diagnostics or references in one
+    /// method - reuse the sibling scan instead of repeating it per
+    /// query; a first-time node costs the same single scan as the
+    /// uncached finish path.
+    overload_cache: Mutex<HashMap<usize, Option<usize>>>,
 }
 
 impl ContainingIndex {
@@ -500,10 +530,32 @@ impl ContainingIndex {
             true
         }
         if valid(&roots, None) {
-            Some(Self { roots })
+            Some(Self {
+                roots,
+                overload_cache: Mutex::new(HashMap::new()),
+            })
         } else {
             None
         }
+    }
+
+    fn overload_of(&self, nodes: &[SymbolNode], idx: usize) -> Option<usize> {
+        let key = &nodes[idx] as *const SymbolNode as usize;
+        {
+            let cache = self
+                .overload_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = cache.get(&key) {
+                return *v;
+            }
+        }
+        let value = overload_index_of(nodes, idx);
+        self.overload_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+        value
     }
 
     pub fn find(&self, line: u32, character: u32) -> Option<FoundSymbol<'_>> {
@@ -546,7 +598,7 @@ impl ContainingIndex {
         let mut best: Option<Best> = None;
         let mut prefix = Vec::new();
         walk(&self.roots, &mut prefix, line, character, &mut best);
-        finish_best(best)
+        finish_best_with(best, |nodes, idx| self.overload_of(nodes, idx))
     }
 
     /// Smallest-span containing container symbol, falling back to the
@@ -617,7 +669,9 @@ impl ContainingIndex {
             &mut best_any,
             &mut best_container,
         );
-        finish_best(best_container.or(best_any))
+        finish_best_with(best_container.or(best_any), |nodes, idx| {
+            self.overload_of(nodes, idx)
+        })
     }
 }
 
@@ -1300,5 +1354,66 @@ mod tests {
             vec![node("C", 6, 0, 0, 8, 1, vec![])],
         )]);
         assert!(ContainingIndex::new(early).is_none());
+    }
+
+    #[test]
+    fn containing_index_overload_cache_matches_scan_large_group() {
+        fn node(name: &str, kind: u32, sl: u32, el: u32, children: Vec<SymbolNode>) -> SymbolNode {
+            SymbolNode {
+                name: name.to_string(),
+                kind,
+                range: LspRange {
+                    start_line: sl,
+                    start_char: 0,
+                    end_line: el,
+                    end_char: 1,
+                },
+                selection: LspRange::default(),
+                children,
+                detail: None,
+            }
+        }
+        // 70 same-name methods in one class (large sibling group),
+        // plus a second class reusing the name at the roots level.
+        let mut roots: Vec<SymbolNode> = Vec::new();
+        let mut queries: Vec<(u32, u32)> = Vec::new();
+        for c in 0..2u32 {
+            let base = c * 2000;
+            let mut kids = Vec::new();
+            for m in 0..70u32 {
+                let sl = base + m * 10;
+                kids.push(node("run", 6, sl, sl + 5, vec![]));
+                queries.push((sl + 1, 0));
+            }
+            roots.push(node("run", 5, base, base + 900, kids));
+        }
+        let index = ContainingIndex::new(Arc::new(roots.clone())).unwrap();
+        let check_round = |index: &ContainingIndex| {
+            for &(l, ch) in &queries {
+                let got = index.find(l, ch).unwrap();
+                let want = deepest_containing(&roots, l, ch).unwrap();
+                assert_eq!(got.name_path, want.name_path, "at {l}:{ch}");
+                assert_eq!(got.components, want.components, "at {l}:{ch}");
+                assert_eq!(got.node.range, want.node.range, "at {l}:{ch}");
+            }
+        };
+        check_round(&index);
+        let cached_after_first = index.overload_cache.lock().unwrap().len();
+        assert!(cached_after_first > 0);
+        // Second round is served from the cache: identical results,
+        // no new entries (one per distinct best-path node).
+        check_round(&index);
+        assert_eq!(
+            index.overload_cache.lock().unwrap().len(),
+            cached_after_first
+        );
+        let last = index.find(69 * 10 + 1, 0).unwrap();
+        assert_eq!(last.name_path, "run[0]/run[69]");
+        assert_eq!(last.components, vec![("run", Some(0)), ("run", Some(69))]);
+        let pref = index.find_preferring_container(69 * 10 + 1, 0).unwrap();
+        assert_eq!(pref.name_path, "run[0]/run[69]");
+        // Between methods only the class contains the point.
+        let pref_gap = index.find_preferring_container(69 * 10 + 7, 0).unwrap();
+        assert_eq!(pref_gap.name_path, "run[0]");
     }
 }
