@@ -791,6 +791,53 @@ fn canonical_within_root(root: &Path, path: &Path) -> Option<PathBuf> {
     canon_path.starts_with(&canon_root).then_some(canon_path)
 }
 
+/// Referans konumlarını dosyaya göre grupla (ilk görülen dosya sırası ve
+/// dosya-içi satır sırası korunur). Kök bir kez, her farklı dosya bir kez
+/// canonicalize edilir; tekrarlayan referanslar HashMap indeksiyle bulunur
+/// (önceki yol her referansta iki canonicalize + doğrusal tarama yapıyordu).
+/// Kendine ait (self_line/self_char) konum ve kök dışı / var olmayan yollar
+/// atlanır.
+fn group_reference_lines_by_file(
+    locations: Vec<(PathBuf, LspRange)>,
+    root: &Path,
+    self_path: &Path,
+    self_line: u32,
+    self_char: u32,
+) -> Vec<(String, Vec<u32>)> {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut index: HashMap<PathBuf, usize> = HashMap::new();
+    let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    for (raw_path, rng) in locations {
+        let canon = match canon_cache.get(&raw_path) {
+            Some(cached) => cached.clone(),
+            None => {
+                let c = fs::canonicalize(&raw_path)
+                    .ok()
+                    .filter(|p| p.starts_with(&canon_root));
+                canon_cache.insert(raw_path.clone(), c.clone());
+                c
+            }
+        };
+        let Some(canon_path) = canon else {
+            continue;
+        };
+        if canon_path == self_path && rng.start_line == self_line && rng.start_char == self_char {
+            continue;
+        }
+        if let Some(&idx) = index.get(&canon_path) {
+            groups[idx].1.push(rng.start_line);
+        } else {
+            let rel = fsutil::rel_string(root, &canon_path);
+            index.insert(canon_path, groups.len());
+            groups.push((rel, vec![rng.start_line]));
+        }
+    }
+    groups
+}
+
 fn normalize_locations(raw: &Value) -> Vec<(PathBuf, LspRange)> {
     let mut out = Vec::new();
     let items: Vec<&Value> = match raw {
@@ -3074,24 +3121,13 @@ impl Engine {
             )
             .await?;
         let locations = normalize_locations(&refs_raw);
-        let mut file_to_lines: Vec<(String, Vec<u32>)> = Vec::new();
-        for (path, rng) in locations {
-            let Some(path) = canonical_within_root(&p.root, &path) else {
-                continue;
-            };
-            if path == abs
-                && rng.start_line == target.selection.start_line
-                && rng.start_char == target.selection.start_char
-            {
-                continue;
-            }
-            let rel = p.rel(&path);
-            if let Some(entry) = file_to_lines.iter_mut().find(|(f, _)| f == &rel) {
-                entry.1.push(rng.start_line);
-            } else {
-                file_to_lines.push((rel, vec![rng.start_line]));
-            }
-        }
+        let file_to_lines = group_reference_lines_by_file(
+            locations,
+            &p.root,
+            &abs,
+            target.selection.start_line,
+            target.selection.start_char,
+        );
         if !file_to_lines.is_empty() {
             let mut m = Map::new();
             for (f, lines) in file_to_lines {
@@ -5162,5 +5198,76 @@ mod tests {
             format_reference_items(&items, 1_000_000),
             "{\"a.ts\":{\"function\":[{\"name_path\":\"A\",\"body_location\":{\"start_line\":0,\"end_line\":1},\"content_around_reference\":\"x\",\"reference_line\":0}]}}"
         );
+    }
+    #[test]
+    fn group_reference_lines_by_file_preserves_order_and_skips() {
+        let base = test_temp_dir("delgroup");
+        let root = base.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let a = root.join("a.ts");
+        let b = root.join("sub/b.ts");
+        fs::write(&a, "x").unwrap();
+        fs::write(&b, "y").unwrap();
+        let outside = base.join("outside.ts");
+        fs::write(&outside, "z").unwrap();
+        let canon_root = fs::canonicalize(&root).unwrap();
+        let canon_a = fs::canonicalize(&a).unwrap();
+        let rng = |line: u32, ch: u32| LspRange {
+            start_line: line,
+            start_char: ch,
+            end_line: line,
+            end_char: ch + 1,
+        };
+        let locs = vec![
+            (b.clone(), rng(5, 0)),
+            (a.clone(), rng(0, 0)),
+            (a.clone(), rng(2, 3)),
+            (outside.clone(), rng(1, 0)),
+            (root.join("missing.ts"), rng(1, 0)),
+            (b.clone(), rng(9, 1)),
+            (a.clone(), rng(7, 0)),
+        ];
+        let groups = group_reference_lines_by_file(locs, &canon_root, &canon_a, 0, 0);
+        assert_eq!(
+            groups,
+            vec![
+                ("sub/b.ts".to_string(), vec![5, 9]),
+                ("a.ts".to_string(), vec![2, 7]),
+            ]
+        );
+        #[cfg(unix)]
+        {
+            let blink = root.join("blink.ts");
+            let olink = root.join("olink.ts");
+            std::os::unix::fs::symlink(&b, &blink).unwrap();
+            std::os::unix::fs::symlink(&outside, &olink).unwrap();
+            let groups2 = group_reference_lines_by_file(
+                vec![
+                    (blink, rng(11, 0)),
+                    (olink, rng(3, 0)),
+                    (b.clone(), rng(12, 0)),
+                ],
+                &canon_root,
+                &canon_a,
+                0,
+                0,
+            );
+            assert_eq!(
+                groups2,
+                vec![("sub/b.ts".to_string(), vec![11, 12])],
+                "ic symlink ayni dosyaya birlesmeli, dis symlink atlanmali"
+            );
+        }
+        assert!(
+            group_reference_lines_by_file(
+                vec![(outside.clone(), rng(1, 0))],
+                &canon_root,
+                &canon_a,
+                0,
+                0
+            )
+            .is_empty()
+        );
+        fs::remove_dir_all(&base).unwrap();
     }
 }
