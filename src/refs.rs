@@ -140,7 +140,7 @@ pub(super) type IgnoreStamps = Vec<(PathBuf, Option<(u128, u64)>)>;
 /// konumlardaki sabit adaylar), .git/info/exclude izlenir. Sabit
 /// adaylar yokken de saklanir ki sonradan olusmalari yakalansin;
 /// izlenen dizinlerde olusma dizin mtime'i ile zaten yakalanir.
-pub(super) fn ignore_file_stamps(root: &Path, dirs: &DirStamps) -> IgnoreStamps {
+pub(super) fn ignore_file_stamps(root: &Path, start: &Path, dirs: &DirStamps) -> IgnoreStamps {
     let mut out: IgnoreStamps = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let push_existing = |p: PathBuf, out: &mut IgnoreStamps, seen: &mut HashSet<PathBuf>| {
@@ -159,6 +159,15 @@ pub(super) fn ignore_file_stamps(root: &Path, dirs: &DirStamps) -> IgnoreStamps 
     for d in dirs.keys() {
         push_existing(d.join(".gitignore"), &mut out, &mut seen);
         push_existing(d.join(".ignore"), &mut out, &mut seen);
+    }
+    // Yuruus kokunden proje kokune kadarki ara dizinlerin ignore
+    // dosyalari (adli-dizin yuruyusunde): icerik duzenlemeleri yakalanmali.
+    for a in start.ancestors() {
+        push_always(a.join(".gitignore"), &mut out, &mut seen);
+        push_always(a.join(".ignore"), &mut out, &mut seen);
+        if a == root {
+            break;
+        }
     }
     for a in root.ancestors().skip(1) {
         push_always(a.join(".gitignore"), &mut out, &mut seen);
@@ -206,13 +215,14 @@ pub(super) fn dir_stamp(path: &Path) -> Option<(u128, u64)> {
 
 pub(super) fn walk_files_and_dirs(
     root: &Path,
+    start: &Path,
     ignored: &[String],
     extensions: &[String],
 ) -> Result<(Vec<PathBuf>, DirStamps, IgnoreStamps)> {
     let ignore_matcher = IgnoreMatcher::new(ignored);
     let ext_set: HashSet<String> = extensions.iter().map(|e| e.to_ascii_lowercase()).collect();
     let root_b = root.to_path_buf();
-    let mut builder = WalkBuilder::new(root);
+    let mut builder = WalkBuilder::new(start);
     builder
         .hidden(true)
         .git_ignore(true)
@@ -254,7 +264,7 @@ pub(super) fn walk_files_and_dirs(
         }
     }
     files.sort();
-    let ignore_stamps = ignore_file_stamps(root, &dirs);
+    let ignore_stamps = ignore_file_stamps(root, start, &dirs);
     Ok((files, dirs, ignore_stamps))
 }
 
@@ -321,7 +331,8 @@ impl RefIndex {
                 .any(|(p, stamp)| dir_stamp(p).as_ref() != Some(stamp));
         let mut changed: Vec<(PathBuf, Option<u32>, u128, u64)> = Vec::new();
         if dirs_dirty {
-            let (files, dirs, ignore_stamps) = walk_files_and_dirs(root, ignored, extensions)?;
+            let (files, dirs, ignore_stamps) =
+                walk_files_and_dirs(root, root, ignored, extensions)?;
             self.dir_stamps = dirs;
             self.ignore_stamps = ignore_stamps;
             let current: HashSet<&Path> = files.iter().map(|p| p.as_path()).collect();

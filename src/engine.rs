@@ -113,9 +113,9 @@ fn build_symbol_counts(cache: &HashMap<PathBuf, CacheEntry>) -> HashMap<(String,
     counts
 }
 
-/// Tüm-proje dosya listesi önbelleği: uzanti imzasi + dosyalar + dizin
-/// damgalari + ignore dosyasi damgalari (.gitignore icerik duzenlemesi
-/// dizin mtime'ini degistirmez).
+/// Dosya listesi onbellegi: rel dizin anahtari ("" = tum proje) ->
+/// uzanti imzasi + dosyalar + dizin damgalari + ignore dosyasi
+/// damgalari (.gitignore icerik duzenlemesi dizin mtime'ini degistirmez).
 struct SymbolFilesCache {
     extensions: Vec<String>,
     files: Vec<PathBuf>,
@@ -131,7 +131,7 @@ pub struct ProjectState {
     line_cache: Mutex<HashMap<PathBuf, LineCacheEntry>>,
     in_flight: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     refs_index: Mutex<Option<refs::RefIndex>>,
-    symbol_files_cache: std::sync::Mutex<Option<SymbolFilesCache>>,
+    symbol_files_cache: std::sync::Mutex<HashMap<String, SymbolFilesCache>>,
     lsp_synced: Mutex<Option<LspSyncState>>,
     dirty: AtomicBool,
 }
@@ -441,7 +441,7 @@ impl ProjectState {
             line_cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             refs_index: Mutex::new(None),
-            symbol_files_cache: std::sync::Mutex::new(None),
+            symbol_files_cache: std::sync::Mutex::new(HashMap::new()),
             lsp_synced: Mutex::new(None),
             dirty: AtomicBool::new(false),
         }
@@ -617,7 +617,7 @@ impl ProjectState {
         }
         *self.lsp_synced.lock().await = None;
         if let Ok(mut c) = self.symbol_files_cache.lock() {
-            *c = None;
+            c.clear();
         }
         self.line_cache.lock().await.clear();
     }
@@ -1002,7 +1002,10 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
     let fams = active_families(&state.project);
     let exts = extensions_for_families(&fams);
     let label = active_language_servers_label(&state.project);
-    if !relative_path.trim().is_empty() {
+    // Anahtar + baslangic: bos yol tum proje (""), adli dizin rel yolu.
+    let (key, start) = if relative_path.trim().is_empty() {
+        (String::new(), state.project.root.clone())
+    } else {
         let p = state.project.resolve(relative_path)?;
         if !p.exists() {
             bail!("File or directory {relative_path} does not exist in the project.");
@@ -1015,14 +1018,8 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
             }
             return Ok(vec![p]);
         }
-        let opts = WalkOpts {
-            ignored_paths: state.project.ignored(),
-            extensions: Some(&exts),
-            include_glob: None,
-            exclude_glob: None,
-        };
-        return fsutil::walk_files(&state.project.root, Some(relative_path), &opts);
-    }
+        (fsutil::rel_string(&state.project.root, &p), p)
+    };
     // Sicak yol: onceki yuruyusun dizin damgalari hala tutuyorsa dosya
     // listesi onbelekten doner (refs RefIndex ile ayni dogrulama: dizin
     // mtime'i dosya ekleme/silme/yeniden adlandirmada degisir, icerik
@@ -1034,7 +1031,7 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
             .symbol_files_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.as_ref().and_then(|c| {
+        cache.get(&key).and_then(|c| {
             if c.extensions == exts {
                 Some((
                     c.files.clone(),
@@ -1055,14 +1052,17 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
         return Ok(files);
     }
     let (files, dirs, ignore_stamps) =
-        refs::walk_files_and_dirs(&state.project.root, state.project.ignored(), &exts)?;
+        refs::walk_files_and_dirs(&state.project.root, &start, state.project.ignored(), &exts)?;
     if let Ok(mut cache) = state.symbol_files_cache.lock() {
-        *cache = Some(SymbolFilesCache {
-            extensions: exts.clone(),
-            files: files.clone(),
-            dir_stamps: dirs.into_iter().collect(),
-            ignore_stamps,
-        });
+        cache.insert(
+            key,
+            SymbolFilesCache {
+                extensions: exts.clone(),
+                files: files.clone(),
+                dir_stamps: dirs.into_iter().collect(),
+                ignore_stamps,
+            },
+        );
     }
     Ok(files)
 }
@@ -1254,7 +1254,12 @@ async fn lsp_reference_locations(
                 .iter()
                 .any(|(p, stamp)| refs::dir_stamp(p).as_ref() != Some(stamp));
         let files = if dirs_dirty {
-            match refs::walk_files_and_dirs(&state.project.root, state.project.ignored(), &exts) {
+            match refs::walk_files_and_dirs(
+                &state.project.root,
+                &state.project.root,
+                state.project.ignored(),
+                &exts,
+            ) {
                 Ok((files, dirs, ignore_stamps)) => {
                     sync.dir_stamps = dirs;
                     sync.ignore_stamps = ignore_stamps;
@@ -5581,7 +5586,7 @@ mod tests {
         assert_eq!(first, fresh(&st));
         {
             let cache = st.symbol_files_cache.lock().unwrap();
-            let c = cache.as_ref().expect("onbellek dolu olmali");
+            let c = cache.get("").expect("onbellek dolu olmali");
             assert_eq!(c.files, first);
             assert!(c.dir_stamps.iter().any(|(dp, _)| dp == &root));
             assert!(c.dir_stamps.iter().any(|(dp, _)| dp.ends_with("empty")));
@@ -5632,6 +5637,88 @@ mod tests {
         assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
         write(".gitignore", "a.ts\n");
         assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_dir_symbol_files_cache_matches_walk_and_detects_changes() {
+        // Adli dizin kolu da onbellekli olmali: her adimda taze
+        // walk_files(Some(dizin)) ile birebir ayni liste donmeli.
+        let root = test_temp_dir("symfiles-nameddir");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+        };
+        write("src/lib/a.ts", "export const a = 1;\n");
+        write("src/lib/b.ts", "export const b = 1;\n");
+        write("src/other.ts", "export const o = 1;\n");
+        write("top.ts", "export const t = 1;\n");
+        fs::create_dir_all(root.join("src/lib/empty")).unwrap();
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        let fresh_dir = |st: &Arc<ProjectState>, rel: &str| {
+            let exts = extensions_for_families(&active_families(&st.project));
+            let opts = WalkOpts {
+                ignored_paths: st.project.ignored(),
+                extensions: Some(&exts),
+                include_glob: None,
+                exclude_glob: None,
+            };
+            fsutil::walk_files(&st.project.root, Some(rel), &opts).unwrap()
+        };
+        let first = collect_symbol_files(&st, "src/lib").unwrap();
+        assert_eq!(first, fresh_dir(&st, "src/lib"));
+        assert_eq!(first.len(), 2);
+        {
+            // Sicak yol onbellegi: ikinci cagri ayni anahtari kullanmali.
+            let cache = st.symbol_files_cache.lock().unwrap();
+            let c = cache
+                .get("src/lib")
+                .expect("adli dizin onbellegi dolu olmali");
+            assert_eq!(c.files, first);
+            assert!(c.dir_stamps.iter().any(|(dp, _)| dp.ends_with("empty")));
+        }
+        assert_eq!(collect_symbol_files(&st, "src/lib").unwrap(), first);
+        // Ekleme / bos dizine ekleme / yeni alt dizin / silme.
+        write("src/lib/c.ts", "export const c = 1;\n");
+        assert_eq!(
+            collect_symbol_files(&st, "src/lib").unwrap(),
+            fresh_dir(&st, "src/lib")
+        );
+        write("src/lib/empty/d.ts", "export const d = 1;\n");
+        assert_eq!(
+            collect_symbol_files(&st, "src/lib").unwrap(),
+            fresh_dir(&st, "src/lib")
+        );
+        write("src/lib/newsub/e.ts", "export const e = 1;\n");
+        assert_eq!(
+            collect_symbol_files(&st, "src/lib").unwrap(),
+            fresh_dir(&st, "src/lib")
+        );
+        fs::remove_file(root.join("src/lib/a.ts")).unwrap();
+        assert_eq!(
+            collect_symbol_files(&st, "src/lib").unwrap(),
+            fresh_dir(&st, "src/lib")
+        );
+        // Ara dizin (src) .gitignore icerik duzenlemesi.
+        write("src/.gitignore", "b.ts\n");
+        assert_eq!(
+            collect_symbol_files(&st, "src/lib").unwrap(),
+            fresh_dir(&st, "src/lib")
+        );
+        write("src/.gitignore", "# nothing ignored\n");
+        assert_eq!(
+            collect_symbol_files(&st, "src/lib").unwrap(),
+            fresh_dir(&st, "src/lib")
+        );
+        // Kok .gitignore icerik duzenlemesi (dizin damgasi degismez).
+        write(".gitignore", "c.ts\n");
+        assert_eq!(
+            collect_symbol_files(&st, "src/lib").unwrap(),
+            fresh_dir(&st, "src/lib")
+        );
         engine.shutdown().await;
         fs::remove_dir_all(&root).unwrap();
     }
