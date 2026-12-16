@@ -79,20 +79,16 @@ async fn handle_request(
             send(&writer, &response(id, json!({}))).await;
         }
         "tools/list" => {
-            // Dislanan arac yoksa hazir JSON kullan: tanimlar her cagrida
-            // yeniden kurulup serilestirilmiyor (sicak yol ~0.9ms -> dogrudan yazim).
+            // Hazir JSON kullan (dislama imzasiyla onbellekli): tanimlar
+            // her cagrida yeniden kurulup serilestirilmiyor.
             let st = engine.current().await;
-            if st.project.config.excluded_tools.is_empty() {
-                let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
-                let line = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{{\"tools\":{}}}}}",
-                    tools::tool_definitions_json()
-                );
-                send_raw(&writer, &line).await;
-            } else {
-                let defs = tools::active_tool_definitions(&engine).await;
-                send(&writer, &response(id, json!({"tools": defs}))).await;
-            }
+            let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
+            let defs_json =
+                tools::tool_definitions_json_filtered(&st.project.config.excluded_tools);
+            let line = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{{\"tools\":{defs_json}}}}}"
+            );
+            send_raw(&writer, &line).await;
         }
         "tools/call" => {
             let name = params

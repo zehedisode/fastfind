@@ -43,6 +43,39 @@ pub fn tool_definitions_json() -> &'static str {
     })
 }
 
+/// Dislanan arac imzasiyla anahtarlanmis serilestirilmis tanim listesi.
+/// Imza sirali+tekilsiz oldugu icin ayni dislama kumesi (siradan bagimsiz)
+/// ayni onbellek girdisini kullanir; her farkli kumede bir kez uretilir.
+pub fn tool_definitions_json_filtered(excluded: &[String]) -> std::sync::Arc<String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Arc<String>>>> = OnceLock::new();
+    let mut key: Vec<String> = excluded.to_vec();
+    key.sort();
+    key.dedup();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(hit) = map.get(&key)
+    {
+        return Arc::clone(hit);
+    }
+    let filtered: Vec<Value> = tool_definitions()
+        .into_iter()
+        .filter(|t| {
+            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            !key.iter().any(|e| e == name)
+        })
+        .collect();
+    let built = Arc::new(serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".to_string()));
+    if let Ok(mut map) = cache.lock() {
+        if let Some(existing) = map.get(&key) {
+            return Arc::clone(existing);
+        }
+        map.insert(key, Arc::clone(&built));
+    }
+    built
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     let mode_prop = || json!({"type": "string", "enum": ["literal", "regex"], "description": "How to interpret needle: 'literal' (exact match) or 'regex' (regular expression with DOTALL and MULTILINE semantics; use $!1, $!2 for group backreferences in repl)."});
     vec![
@@ -821,17 +854,6 @@ async fn dispatch_tool(engine: &Arc<Engine>, name: &str, args: &Value) -> Result
     }
 }
 
-pub async fn active_tool_definitions(engine: &Arc<Engine>) -> Vec<Value> {
-    let st = engine.current().await;
-    tool_definitions()
-        .into_iter()
-        .filter(|t| {
-            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            !st.project.config.excluded_tools.iter().any(|e| e == name)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,5 +908,40 @@ mod tests {
             cached.as_bytes(),
             tool_definitions_json().as_bytes()
         ));
+    }
+    #[test]
+    fn tool_definitions_json_filtered_matches_filtered_definitions() {
+        let excl: Vec<String> = ["read_file", "find_symbol"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let filtered = tool_definitions_json_filtered(&excl);
+        let parsed: Value =
+            serde_json::from_str(&filtered).expect("filtered tools JSON must parse");
+        let expect: Vec<Value> = tool_definitions()
+            .into_iter()
+            .filter(|t| {
+                let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                !excl.iter().any(|e| e == name)
+            })
+            .collect();
+        assert_eq!(parsed, Value::Array(expect));
+        assert_eq!(parsed.as_array().map(|a| a.len()), Some(28));
+        // Ayni kume farkli sira/tekrarla gelirse ayni onbellek girdisi doner.
+        let again = tool_definitions_json_filtered(&[
+            "find_symbol".to_string(),
+            "read_file".to_string(),
+            "find_symbol".to_string(),
+        ]);
+        assert!(Arc::ptr_eq(&filtered, &again));
+        // Bos dislama tum listeyle birebir aynidir, bilinmeyen ad sonucu degistirmez.
+        assert_eq!(
+            tool_definitions_json_filtered(&[]).as_str(),
+            tool_definitions_json()
+        );
+        let unknown: Value =
+            serde_json::from_str(&tool_definitions_json_filtered(&["nope_tool".to_string()]))
+                .unwrap();
+        assert_eq!(unknown.as_array().map(|a| a.len()), Some(30));
     }
 }
