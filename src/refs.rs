@@ -101,6 +101,36 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
     Some((mtime, md.len()))
 }
 
+/// Dosya damgalarını (mtime_ns, boyut) toplu alır; çok dosyada işi
+/// iş parçacıklarına böler, az dosyada tek iş parçacığında kalır. Sıra korunur.
+fn file_stamps_parallel(paths: &[&Path]) -> Vec<Option<(u128, u64)>> {
+    const PARALLEL_THRESHOLD: usize = 128;
+    let sequential = |paths: &[&Path]| paths.iter().map(|p| file_stamp(p)).collect::<Vec<_>>();
+    if paths.len() < PARALLEL_THRESHOLD {
+        return sequential(paths);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(paths.len());
+    if workers <= 1 {
+        return sequential(paths);
+    }
+    let chunk = paths.len().div_ceil(workers);
+    let mut out = Vec::with_capacity(paths.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk)
+            .map(|c| scope.spawn(move || c.iter().map(|p| file_stamp(p)).collect::<Vec<_>>()))
+            .collect();
+        for h in handles {
+            out.extend(h.join().expect("stamp worker panicked"));
+        }
+    });
+    out
+}
+
 pub(super) fn dir_stamp(path: &Path) -> Option<(u128, u64)> {
     let md = fs::metadata(path).ok()?;
     if !md.is_dir() {
@@ -252,9 +282,11 @@ impl RefIndex {
             for id in stale_ids {
                 self.remove_file(id);
             }
+            let paths: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
+            let stamps = file_stamps_parallel(&paths);
             let mut remove_ids = Vec::new();
-            for path in files {
-                let Some((mtime_ns, size)) = file_stamp(&path) else {
+            for (path, stamp) in files.into_iter().zip(stamps) {
+                let Some((mtime_ns, size)) = stamp else {
                     if let Some(id) = self.path_to_id.get(&path).copied() {
                         remove_ids.push(id);
                     }
@@ -276,12 +308,21 @@ impl RefIndex {
                 self.remove_file(id);
             }
         } else {
+            let items: Vec<(u32, &Path)> = self
+                .files
+                .iter()
+                .map(|(id, entry)| (*id, entry.path.as_path()))
+                .collect();
+            let paths: Vec<&Path> = items.iter().map(|(_, p)| *p).collect();
+            let stamps = file_stamps_parallel(&paths);
             let mut missing = Vec::new();
-            for (&id, entry) in &self.files {
-                match file_stamp(&entry.path) {
-                    Some((mtime_ns, size)) if entry.mtime_ns == mtime_ns && entry.size == size => {}
+            for ((id, path), stamp) in items.into_iter().zip(stamps) {
+                match stamp {
                     Some((mtime_ns, size)) => {
-                        changed.push((entry.path.clone(), Some(id), mtime_ns, size));
+                        let entry = self.files.get(&id).expect("indexed entry");
+                        if entry.mtime_ns != mtime_ns || entry.size != size {
+                            changed.push((path.to_path_buf(), Some(id), mtime_ns, size));
+                        }
                     }
                     None => missing.push(id),
                 }
@@ -1259,6 +1300,42 @@ mod tests {
         assert_eq!(locs.len(), 1);
         assert!(locs[0].0.ends_with("b.ts"));
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_stamp_refresh_many_files() {
+        // 200 dosya paralel damga yolunu (>128 esik) kullanir; yerinde
+        // degisiklik (dirty olmayan dal), silme ve yeni dosya (yuruyus
+        // dali) dogru islenmeli.
+        let root = temp_dir("many");
+        let exts = vec!["ts".to_string()];
+        for i in 0..200 {
+            fs::write(
+                root.join(format!("f{i}.ts")),
+                format!("const alpha = {i};\nconst u{i} = alpha;\n"),
+            )
+            .unwrap();
+        }
+        let mut idx = RefIndex::new();
+        idx.refresh(&root, &[], &exts).await.unwrap();
+        assert_eq!(idx.indexed_files(), 200);
+        assert_eq!(idx.locations("alpha").len(), 400);
+        assert_eq!(idx.locations("missing_token_xyz").len(), 0);
+
+        // Yerinde degisiklik: dizin damgasi degismez, dosya damgasi degisir.
+        fs::write(root.join("f77.ts"), "const beta = alpha;\n").unwrap();
+        idx.refresh(&root, &[], &exts).await.unwrap();
+        assert_eq!(idx.locations("alpha").len(), 399);
+        assert_eq!(idx.locations("beta").len(), 1);
+
+        // Silme ve yeni dosya: dizin damgasi degisir, tam yuruyus dali calisir.
+        fs::remove_file(root.join("f78.ts")).unwrap();
+        fs::write(root.join("new.ts"), "const alpha = 1;\nalpha;\n").unwrap();
+        idx.refresh(&root, &[], &exts).await.unwrap();
+        assert_eq!(idx.indexed_files(), 200);
+        assert_eq!(idx.locations("alpha").len(), 399);
+        assert!(idx.locations("alpha")[0].0.ends_with("f0.ts"));
         fs::remove_dir_all(&root).unwrap();
     }
 
