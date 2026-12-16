@@ -103,7 +103,7 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
 
 /// Dosya damgalarını (mtime_ns, boyut) toplu alır; çok dosyada işi
 /// iş parçacıklarına böler, az dosyada tek iş parçacığında kalır. Sıra korunur.
-fn file_stamps_parallel(paths: &[&Path]) -> Vec<Option<(u128, u64)>> {
+pub(crate) fn file_stamps_parallel(paths: &[&Path]) -> Vec<Option<(u128, u64)>> {
     const PARALLEL_THRESHOLD: usize = 128;
     let sequential = |paths: &[&Path]| paths.iter().map(|p| file_stamp(p)).collect::<Vec<_>>();
     if paths.len() < PARALLEL_THRESHOLD {
@@ -176,6 +176,7 @@ pub(super) fn walk_files_and_dirs(
         let rel = fsutil::rel_string(&root_b, entry.path());
         !ignore_matcher.is_ignored(&rel)
     });
+    // Uzantı filtresi yukarıdaki filter_entry'de zaten uygulandı.
     let mut files = Vec::new();
     let mut dirs = HashMap::new();
     for entry in builder.build() {
@@ -189,24 +190,12 @@ pub(super) fn walk_files_and_dirs(
             }
             continue;
         }
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            files.push(path);
         }
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if !ext_set_contains(extensions, &ext) {
-            continue;
-        }
-        files.push(path);
     }
     files.sort();
     Ok((files, dirs))
-}
-
-fn ext_set_contains(extensions: &[String], ext: &str) -> bool {
-    extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))
 }
 
 impl RefIndex {

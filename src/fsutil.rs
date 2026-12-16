@@ -341,6 +341,9 @@ pub fn walk_files(root: &Path, start_rel: Option<&str>, opts: &WalkOpts) -> Resu
         !ignore_matcher.is_ignored(&rel)
     });
 
+    // Uzantı filtresi yukarıdaki filter_entry'de zaten uygulandı; burada
+    // yalnızca include/exclude globları denetlenir (rel yolu yalnızca
+    // glob varken üretilir).
     let mut out = Vec::new();
     for entry in builder.build() {
         let Ok(entry) = entry else { continue };
@@ -348,23 +351,16 @@ pub fn walk_files(root: &Path, start_rel: Option<&str>, opts: &WalkOpts) -> Resu
             continue;
         }
         let path = entry.path().to_path_buf();
-        let rel = rel_string(root, &path);
-        if let Some(inc) = &include
-            && !inc.is_match(&rel)
-        {
-            continue;
-        }
-        if let Some(exc) = &exclude
-            && exc.is_match(&rel)
-        {
-            continue;
-        }
-        if let Some(exts) = opts.extensions {
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if !exts.iter().any(|x| x.eq_ignore_ascii_case(&ext)) {
+        if include.is_some() || exclude.is_some() {
+            let rel = rel_string(root, &path);
+            if let Some(inc) = &include
+                && !inc.is_match(&rel)
+            {
+                continue;
+            }
+            if let Some(exc) = &exclude
+                && exc.is_match(&rel)
+            {
                 continue;
             }
         }
@@ -1000,6 +996,47 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+
+    #[test]
+    fn bench_fsutil_walk_temp() {
+        let root = temp_root("benchwalk");
+        for d in 0..250 {
+            for i in 0..16 {
+                write(&root, &format!("d{d:03}/f{i:02}.ts"), "x\n");
+            }
+        }
+        let exts = vec!["ts".to_string()];
+        let no_ignored: Vec<String> = Vec::new();
+        let opts = WalkOpts {
+            ignored_paths: &no_ignored,
+            extensions: Some(&exts),
+            ..Default::default()
+        };
+        assert_eq!(walk_files(&root, None, &opts).unwrap().len(), 4000);
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            let t = std::time::Instant::now();
+            assert_eq!(walk_files(&root, None, &opts).unwrap().len(), 4000);
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("FSUTIL_WALK_MEDIAN_MS {:.3} MIN {:.3}", times[15], times[0]);
+        let opts_glob = WalkOpts {
+            ignored_paths: &no_ignored,
+            extensions: Some(&exts),
+            include_glob: Some("**/*.ts"),
+            ..Default::default()
+        };
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            let t = std::time::Instant::now();
+            assert_eq!(walk_files(&root, None, &opts_glob).unwrap().len(), 4000);
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("FSUTIL_WALK_GLOB_MEDIAN_MS {:.3} MIN {:.3}", times[15], times[0]);
+        fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn walk_files_respects_ignore_rules_and_filters() {
         let root = temp_root("walk");
@@ -1053,6 +1090,32 @@ mod tests {
         assert_eq!(
             rels(&root, &walk_files(&root, Some("src"), &exc).unwrap()),
             vec!["src/lib.rs"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn walk_files_many_dirs_complete_and_sorted() {
+        // Çok dizinli ağaçta hiçbir dosya düşmemeli ve
+        // çıktıyı sıralı döndürmeli.
+        let root = temp_root("walk-many");
+        let mut expected = Vec::new();
+        for d in 0..40 {
+            for i in 0..10 {
+                let rel = format!("d{d:02}/f{i}.ts");
+                write(&root, &rel, "x\n");
+                expected.push(rel);
+            }
+        }
+        expected.sort();
+        let no_ignored: Vec<String> = Vec::new();
+        let opts = WalkOpts {
+            ignored_paths: &no_ignored,
+            ..Default::default()
+        };
+        assert_eq!(
+            rels(&root, &walk_files(&root, None, &opts).unwrap()),
+            expected
         );
         fs::remove_dir_all(&root).unwrap();
     }

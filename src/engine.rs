@@ -851,21 +851,45 @@ async fn symbols_many(
     state: Arc<ProjectState>,
     files: Vec<PathBuf>,
 ) -> Vec<(PathBuf, Result<Arc<Vec<SymbolNode>>>)> {
-    let sem = Arc::new(Semaphore::new(12));
-    let mut set = JoinSet::new();
-    for file in files {
-        let st = state.clone();
-        let sem = sem.clone();
-        set.spawn(async move {
-            let _permit = sem.acquire_owned().await;
-            let res = st.document_symbols_file(&file).await;
-            (file, res)
-        });
+    // Sıcak yol: dosya damgaları paralel alınır ve önbellek isabetleri tek
+    // kilit altında toplanır; görev yalnızca önbellek miss'leri için açılır.
+    let stamps = {
+        let paths: Vec<&Path> = files.iter().map(|p| p.as_path()).collect();
+        refs::file_stamps_parallel(&paths)
+    };
+    let mut out: Vec<(PathBuf, Result<Arc<Vec<SymbolNode>>>)> = Vec::new();
+    let mut misses: Vec<PathBuf> = Vec::new();
+    {
+        let cache = state.cache.lock().await;
+        for (path, stamp) in files.iter().zip(stamps) {
+            let hit = stamp.and_then(|(mtime_ns, size)| {
+                cache
+                    .get(path)
+                    .filter(|e| e.mtime_ns == mtime_ns && e.size == size)
+                    .map(|e| e.symbols.clone())
+            });
+            match hit {
+                Some(nodes) => out.push((path.clone(), Ok(nodes))),
+                None => misses.push(path.clone()),
+            }
+        }
     }
-    let mut out = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok(item) = joined {
-            out.push(item);
+    if !misses.is_empty() {
+        let sem = Arc::new(Semaphore::new(12));
+        let mut set = JoinSet::new();
+        for file in misses {
+            let st = state.clone();
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let res = st.document_symbols_file(&file).await;
+                (file, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                out.push(item);
+            }
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
