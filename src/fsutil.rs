@@ -350,6 +350,19 @@ pub fn walk_files(root: &Path, start_rel: Option<&str>, opts: &WalkOpts) -> Resu
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
+        // Kok tek dosya ise (depth 0) filter_entry atlandi; uzanti filtresi burada uygulanir.
+        if entry.depth() == 0
+            && let Some(exts) = opts.extensions
+        {
+            let ext = entry
+                .path()
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !exts.iter().any(|x| x.eq_ignore_ascii_case(&ext)) {
+                continue;
+            }
+        }
         let path = entry.path().to_path_buf();
         if include.is_some() || exclude.is_some() {
             let rel = rel_string(root, &path);
@@ -996,47 +1009,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-
-    #[test]
-    fn bench_fsutil_walk_temp() {
-        let root = temp_root("benchwalk");
-        for d in 0..250 {
-            for i in 0..16 {
-                write(&root, &format!("d{d:03}/f{i:02}.ts"), "x\n");
-            }
-        }
-        let exts = vec!["ts".to_string()];
-        let no_ignored: Vec<String> = Vec::new();
-        let opts = WalkOpts {
-            ignored_paths: &no_ignored,
-            extensions: Some(&exts),
-            ..Default::default()
-        };
-        assert_eq!(walk_files(&root, None, &opts).unwrap().len(), 4000);
-        let mut times = Vec::new();
-        for _ in 0..30 {
-            let t = std::time::Instant::now();
-            assert_eq!(walk_files(&root, None, &opts).unwrap().len(), 4000);
-            times.push(t.elapsed().as_secs_f64() * 1000.0);
-        }
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        eprintln!("FSUTIL_WALK_MEDIAN_MS {:.3} MIN {:.3}", times[15], times[0]);
-        let opts_glob = WalkOpts {
-            ignored_paths: &no_ignored,
-            extensions: Some(&exts),
-            include_glob: Some("**/*.ts"),
-            ..Default::default()
-        };
-        let mut times = Vec::new();
-        for _ in 0..30 {
-            let t = std::time::Instant::now();
-            assert_eq!(walk_files(&root, None, &opts_glob).unwrap().len(), 4000);
-            times.push(t.elapsed().as_secs_f64() * 1000.0);
-        }
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        eprintln!("FSUTIL_WALK_GLOB_MEDIAN_MS {:.3} MIN {:.3}", times[15], times[0]);
-        fs::remove_dir_all(&root).unwrap();
-    }
     #[test]
     fn walk_files_respects_ignore_rules_and_filters() {
         let root = temp_root("walk");
@@ -1090,6 +1062,31 @@ mod tests {
         assert_eq!(
             rels(&root, &walk_files(&root, Some("src"), &exc).unwrap()),
             vec!["src/lib.rs"]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn walk_files_single_file_start_applies_extension_filter() {
+        // Tek dosya baslangici (depth 0) filter_entry'yi atlar; uzanti
+        // filtresi yine de uygulanmali.
+        let root = temp_root("walk-single-file");
+        write(&root, "a.ts", "x\n");
+        write(&root, "b.txt", "x\n");
+        let no_ignored: Vec<String> = Vec::new();
+        let ts_only = WalkOpts {
+            ignored_paths: &no_ignored,
+            extensions: Some(&owned(&["ts"])),
+            ..Default::default()
+        };
+        assert!(
+            walk_files(&root, Some("b.txt"), &ts_only)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rels(&root, &walk_files(&root, Some("a.ts"), &ts_only).unwrap()),
+            vec!["a.ts"]
         );
         fs::remove_dir_all(&root).unwrap();
     }
