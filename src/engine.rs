@@ -2020,55 +2020,7 @@ impl Engine {
         let st = self.current().await;
         let p = &st.project;
         let hits = fsutil::search_pattern(&p.root, p.ignored(), pattern, &opts)?;
-        let mut by_file: Vec<(String, Vec<Value>)> = Vec::new();
-        let mut total_matches = 0usize;
-        let mut first_line_by_file: Vec<(String, String)> = Vec::new();
-        for hit in hits {
-            let display_lines = format_hit(&hit);
-            total_matches += 1;
-            if !first_line_by_file.iter().any(|(f, _)| f == &hit.path) {
-                let first = format!(
-                    "{:>4}:{}",
-                    hit.line,
-                    hit.matched_lines.first().cloned().unwrap_or_default()
-                );
-                first_line_by_file.push((hit.path.clone(), first));
-            }
-            if let Some(entry) = by_file.iter_mut().find(|(f, _)| f == &hit.path) {
-                entry.1.push(json!(display_lines));
-            } else {
-                by_file.push((hit.path.clone(), vec![json!(display_lines)]));
-            }
-        }
-        let mut map = Map::new();
-        for (path, blocks) in &by_file {
-            map.insert(path.clone(), Value::Array(blocks.clone()));
-        }
-        let full = Value::Object(map).to_string();
-        let limit = max_chars(max_answer_chars);
-        if full.chars().count() <= limit {
-            return Ok(full);
-        }
-        let mut first_map = Map::new();
-        for (path, first) in &first_line_by_file {
-            first_map.insert(path.clone(), json!(first));
-        }
-        let candidate = format!("Matched lines per file:\n{}", Value::Object(first_map));
-        if candidate.chars().count() <= limit {
-            return Ok(candidate);
-        }
-        let mut counts = Map::new();
-        for (path, blocks) in &by_file {
-            counts.insert(path.clone(), json!(blocks.len()));
-        }
-        let candidate = format!("Match counts per file:\n{}", Value::Object(counts));
-        if candidate.chars().count() <= limit {
-            return Ok(candidate);
-        }
-        Ok(format!(
-            "Found {total_matches} matches in {} files.",
-            by_file.len()
-        ))
+        Ok(format_search_hits(&hits, max_chars(max_answer_chars)))
     }
 
     // ------------------------------------------------------------------
@@ -3599,17 +3551,153 @@ fn format_reference_context(lines: &[String], line: usize) -> String {
 }
 
 fn format_hit(hit: &fsutil::SearchHit) -> String {
-    let mut lines: Vec<String> = Vec::new();
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut sep = "";
     for (ln, text) in &hit.context_before {
-        lines.push(format!("...{:>4}:{}", ln, text));
+        let _ = write!(out, "{sep}...{ln:>4}:{text}");
+        sep = "\n";
     }
     for (i, text) in hit.matched_lines.iter().enumerate() {
-        lines.push(format!("  >{:>4}:{}", hit.line + i, text));
+        let _ = write!(out, "{sep}  >{:>4}:{text}", hit.line + i);
+        sep = "\n";
     }
     for (ln, text) in &hit.context_after {
-        lines.push(format!("...{:>4}:{}", ln, text));
+        let _ = write!(out, "{sep}...{ln:>4}:{text}");
+        sep = "\n";
     }
-    lines.join("\n")
+    out
+}
+
+/// Char count of `s` serialized as a JSON string (quotes included and
+/// escapes expanded), matching serde_json exactly.
+fn json_string_chars(s: &str) -> usize {
+    let mut n = 2;
+    for c in s.chars() {
+        n += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            _ => 1,
+        };
+    }
+    n
+}
+
+fn within_limit(s: &str, limit: usize) -> bool {
+    s.len() <= limit || s.chars().take(limit + 1).count() <= limit
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push_str(&serde_json::to_string(s).expect("serializing a string cannot fail"));
+}
+
+/// Render search hits grouped by file (first-seen order), exactly as the
+/// old serde_json::Value object did, but in one linear pass: a hash index
+/// replaces per-hit linear scans, the JSON text is streamed into a single
+/// String (no Value tree or clones), and the full text's char count is
+/// tracked incrementally so formatting stops as soon as it exceeds
+/// `limit` — only per-file counts and first lines are kept afterwards,
+/// which is all the fallback renderings need.
+fn format_search_hits(hits: &[fsutil::SearchHit], limit: usize) -> String {
+    struct Group {
+        path: String,
+        blocks: Vec<String>,
+        first: String,
+        count: usize,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut full_chars = 2usize; // "{}"
+    let mut overflow = false;
+    for hit in hits {
+        let idx = match index.get(&hit.path) {
+            Some(&i) => i,
+            None => {
+                let i = groups.len();
+                index.insert(hit.path.clone(), i);
+                groups.push(Group {
+                    path: hit.path.clone(),
+                    blocks: Vec::new(),
+                    first: format!(
+                        "{:>4}:{}",
+                        hit.line,
+                        hit.matched_lines.first().map_or("", String::as_str)
+                    ),
+                    count: 0,
+                });
+                i
+            }
+        };
+        let is_new_file = groups[idx].count == 0;
+        groups[idx].count += 1;
+        if overflow {
+            continue;
+        }
+        let block = format_hit(hit);
+        let block_chars = json_string_chars(&block);
+        if is_new_file {
+            full_chars += json_string_chars(&groups[idx].path) + 2 + block_chars;
+            if groups.len() > 1 {
+                full_chars += 1; // comma before this file's entry
+            }
+        } else {
+            full_chars += 1 + block_chars; // comma before this block
+        }
+        groups[idx].blocks.push(block);
+        if full_chars > limit {
+            overflow = true;
+            for g in &mut groups {
+                g.blocks.clear();
+            }
+        }
+    }
+    if !overflow && full_chars <= limit {
+        let mut out = String::with_capacity(full_chars);
+        out.push('{');
+        for (fi, g) in groups.iter().enumerate() {
+            if fi > 0 {
+                out.push(',');
+            }
+            push_json_string(&mut out, &g.path);
+            out.push_str(":[");
+            for (bi, b) in g.blocks.iter().enumerate() {
+                if bi > 0 {
+                    out.push(',');
+                }
+                push_json_string(&mut out, b);
+            }
+            out.push(']');
+        }
+        out.push('}');
+        return out;
+    }
+    let mut candidate = String::from("Matched lines per file:\n{");
+    for (fi, g) in groups.iter().enumerate() {
+        if fi > 0 {
+            candidate.push(',');
+        }
+        push_json_string(&mut candidate, &g.path);
+        candidate.push(':');
+        push_json_string(&mut candidate, &g.first);
+    }
+    candidate.push('}');
+    if within_limit(&candidate, limit) {
+        return candidate;
+    }
+    let mut candidate = String::from("Match counts per file:\n{");
+    for (fi, g) in groups.iter().enumerate() {
+        if fi > 0 {
+            candidate.push(',');
+        }
+        push_json_string(&mut candidate, &g.path);
+        candidate.push(':');
+        candidate.push_str(&g.count.to_string());
+    }
+    candidate.push('}');
+    if within_limit(&candidate, limit) {
+        return candidate;
+    }
+    format!("Found {} matches in {} files.", hits.len(), groups.len())
 }
 
 fn count_leading_newlines(text: &str) -> usize {
@@ -4266,5 +4354,73 @@ mod tests {
         assert!(cfg.contains("activate_project is disabled"), "{cfg}");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&shared_root).unwrap();
+    }
+
+    fn search_hit(
+        path: &str,
+        line: usize,
+        matched: &[&str],
+        before: &[(usize, &str)],
+        after: &[(usize, &str)],
+    ) -> fsutil::SearchHit {
+        fsutil::SearchHit {
+            path: path.to_string(),
+            line,
+            matched_lines: matched.iter().map(|s| s.to_string()).collect(),
+            context_before: before.iter().map(|(n, s)| (*n, s.to_string())).collect(),
+            context_after: after.iter().map(|(n, s)| (*n, s.to_string())).collect(),
+        }
+    }
+
+    #[test]
+    fn format_search_hits_matches_serde_grouping() {
+        // Non-consecutive hits for the same file merge into one entry, in
+        // first-seen file order, with JSON escaping identical to serde_json.
+        let hits = vec![
+            search_hit("a.ts", 0, &["say \"hi\" \\ path\tend"], &[], &[(1, "next")]),
+            search_hit("b.ts", 2, &["needlé→"], &[(1, "prev")], &[]),
+            search_hit("a.ts", 5, &["second"], &[(4, "before")], &[]),
+        ];
+        let mut map = Map::new();
+        map.insert(
+            "a.ts".to_string(),
+            json!([format_hit(&hits[0]), format_hit(&hits[2])]),
+        );
+        map.insert("b.ts".to_string(), json!([format_hit(&hits[1])]));
+        let expected = Value::Object(map).to_string();
+        assert_eq!(format_search_hits(&hits, 1_000_000), expected);
+        // Exact char-count boundary with multibyte text (bytes > chars):
+        // the full text fits exactly at its char count.
+        let limit = expected.chars().count();
+        assert_eq!(format_search_hits(&hits, limit), expected);
+    }
+
+    #[test]
+    fn json_string_chars_matches_serde() {
+        let s = "\"\\\n\r\t\u{8}\u{c}\u{1}\u{1f}é\u{7f}";
+        assert_eq!(
+            json_string_chars(s),
+            serde_json::to_string(s).unwrap().chars().count()
+        );
+    }
+
+    #[test]
+    fn format_search_hits_fallbacks() {
+        assert_eq!(format_search_hits(&[], 100), "{}");
+        assert_eq!(format_search_hits(&[], 1), "Found 0 matches in 0 files.");
+        let long = "x".repeat(200);
+        let mut hits = Vec::new();
+        for i in 0..3 {
+            hits.push(search_hit("a.ts", i * 10, &[&long], &[], &[]));
+            hits.push(search_hit("b.ts", i * 10 + 1, &[&long], &[], &[]));
+        }
+        let first = format!(
+            "Matched lines per file:\n{{\"a.ts\":\"{:>4}:{}\",\"b.ts\":\"{:>4}:{}\"}}",
+            0, long, 1, long
+        );
+        assert_eq!(format_search_hits(&hits, first.chars().count()), first);
+        let counts = "Match counts per file:\n{\"a.ts\":3,\"b.ts\":3}".to_string();
+        assert_eq!(format_search_hits(&hits, counts.chars().count()), counts);
+        assert_eq!(format_search_hits(&hits, 10), "Found 6 matches in 2 files.");
     }
 }
