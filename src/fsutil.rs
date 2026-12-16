@@ -404,37 +404,6 @@ fn walk_unfiltered(root: &Path, start_rel: Option<&str>) -> Result<Vec<PathBuf>>
     Ok(out)
 }
 
-/// Walk without ignore rules AND without skipping hidden files (except .git):
-/// used when skip_ignored_files=false for search_pattern. Paths stay inside
-/// the project root because resolve_within_root validates the starting point.
-fn walk_unfiltered_all(root: &Path, start_rel: Option<&str>) -> Result<Vec<PathBuf>> {
-    let start = resolve_within_root(root, start_rel.unwrap_or(""))?;
-    let mut builder = WalkBuilder::new(&start);
-    builder
-        .hidden(false)
-        .parents(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .ignore(false)
-        .require_git(false);
-    builder.filter_entry(|entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        entry.file_name() != std::ffi::OsStr::new(".git")
-    });
-    let mut out = Vec::new();
-    for entry in builder.build() {
-        let Ok(entry) = entry else { continue };
-        if entry.file_type().is_some_and(|t| t.is_file()) {
-            out.push(entry.path().to_path_buf());
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
 // ---------------------------------------------------------------------------
 // fnmatch
 // ---------------------------------------------------------------------------
@@ -692,6 +661,50 @@ pub fn read_files_parallel(paths: &[&Path]) -> Vec<Option<String>> {
     out
 }
 
+/// Walk iterator for search_pattern, using the same builder setup as
+/// walk_files (ignore-aware) or the unfiltered walk (everything but
+/// .git). Per-entry walk errors are yielded as Err items; the caller
+/// skips them exactly like walk_files does.
+fn search_walk(
+    start: &Path,
+    root: &Path,
+    ignored_paths: &[String],
+    skip_ignored_files: bool,
+) -> impl Iterator<Item = Result<ignore::DirEntry, ignore::Error>> + Send {
+    let mut builder = WalkBuilder::new(start);
+    if skip_ignored_files {
+        builder
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .require_git(false);
+        let ignore_matcher = IgnoreMatcher::new(ignored_paths);
+        let root_b = root.to_path_buf();
+        builder.filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            !ignore_matcher.is_ignored(&rel_string(&root_b, entry.path()))
+        });
+    } else {
+        builder
+            .hidden(false)
+            .parents(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
+            .require_git(false);
+        builder.filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            entry.file_name() != std::ffi::OsStr::new(".git")
+        });
+    }
+    builder.build()
+}
+
 /// Serena search_for_pattern: regex search over project files. Rust "regex"
 /// syntax (no lookaround). Files are walked with ignore rules applied; binary
 /// / non-UTF-8 files and read errors are skipped silently. Hits are ordered
@@ -735,42 +748,6 @@ pub fn search_pattern(
     let include = build_matcher(opts.paths_include_glob)?;
     let exclude = build_matcher(opts.paths_exclude_glob)?;
 
-    let files: Vec<PathBuf> = if single_file {
-        vec![start.clone()]
-    } else if opts.skip_ignored_files {
-        walk_files(
-            root,
-            Some(rel_path),
-            &WalkOpts {
-                ignored_paths,
-                ..Default::default()
-            },
-        )?
-    } else {
-        walk_unfiltered_all(root, Some(rel_path))?
-    };
-
-    let mut selected: Vec<(String, PathBuf)> = Vec::new();
-    for path in files {
-        let rel = rel_string(root, &path);
-        if let Some(inc) = &include
-            && !inc.is_match(&rel)
-        {
-            continue;
-        }
-        if let Some(exc) = &exclude
-            && exc.is_match(&rel)
-        {
-            continue;
-        }
-        // The code-extension filter applies to walked files only; an
-        // explicitly named single file is always searched.
-        if !single_file && opts.restrict_search_to_code_files && !is_code_file(&path) {
-            continue;
-        }
-        selected.push((rel, path));
-    }
-
     let run_one = |(rel, path): &(String, PathBuf)| -> Vec<SearchHit> {
         if opts.multiline {
             search_multiline(&re, rel, path, opts)
@@ -779,40 +756,104 @@ pub fn search_pattern(
         }
     };
 
-    if selected.len() < 4 {
-        let mut hits = Vec::new();
-        for item in &selected {
-            hits.extend(run_one(item));
+    if single_file {
+        // An explicitly named single file is always searched (the code
+        // extension filter does not apply), but include/exclude globs do.
+        let rel = rel_string(root, &start);
+        if let Some(inc) = &include
+            && !inc.is_match(&rel)
+        {
+            return Ok(Vec::new());
         }
-        return Ok(hits);
+        if let Some(exc) = &exclude
+            && exc.is_match(&rel)
+        {
+            return Ok(Vec::new());
+        }
+        return Ok(run_one(&(rel, start)));
     }
 
+    // Streaming walk + read: a single producer thread walks the tree
+    // (same ignore rules as the old materialized walks) and feeds
+    // filtered paths through a bounded channel while the workers are
+    // already reading and scanning earlier files. All fallible setup
+    // (root resolution, glob compilation) happened above, so an error
+    // still aborts before any result; per-entry walk errors are skipped
+    // by the producer exactly like walk_files skipped them. Results are
+    // sorted by path at the end, which is the order the old fully
+    // materialized, sorted walk produced.
+    let walk = search_walk(&start, root, ignored_paths, opts.skip_ignored_files);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .min(8)
-        .min(selected.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut per_file: Vec<(usize, Vec<SearchHit>)> = Vec::new();
+        .min(8);
+    // Batches amortize the channel hand-off (one message per 16 files)
+    // while staying small enough for load balance across workers.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(String, PathBuf)>>(32);
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    let root_b = root.to_path_buf();
+    let restrict = opts.restrict_search_to_code_files;
+    let run_one_ref = &run_one;
+    let mut per_file: Vec<(PathBuf, Vec<SearchHit>)> = Vec::new();
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut out = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(item) = selected.get(idx) else { break };
-                        out.push((idx, run_one(item)));
+        let _producer = scope.spawn(move || {
+            let mut batch: Vec<(String, PathBuf)> = Vec::with_capacity(16);
+            for entry in walk {
+                let Ok(entry) = entry else { continue };
+                if !entry.file_type().is_some_and(|t| t.is_file()) {
+                    continue;
+                }
+                let path = entry.path().to_path_buf();
+                let rel = rel_string(&root_b, &path);
+                if let Some(inc) = &include
+                    && !inc.is_match(&rel)
+                {
+                    continue;
+                }
+                if let Some(exc) = &exclude
+                    && exc.is_match(&rel)
+                {
+                    continue;
+                }
+                if restrict && !is_code_file(&path) {
+                    continue;
+                }
+                batch.push((rel, path));
+                if batch.len() == 16 && tx.send(std::mem::take(&mut batch)).is_err() {
+                    return;
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.send(batch);
+            }
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let rx = std::sync::Arc::clone(&rx);
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    let batch = {
+                        let guard = rx.lock().expect("search receiver lock poisoned");
+                        guard.recv()
+                    };
+                    let Ok(batch) = batch else { break };
+                    for item in batch {
+                        let hits = run_one_ref(&item);
+                        out.push((item.1, hits));
                     }
-                    out
-                })
-            })
-            .collect();
+                }
+                out
+            }));
+        }
+        // Drop our receiver clone so a producer blocked on a full channel
+        // unblocks with an error if every worker has exited.
+        drop(rx);
         for h in handles {
             per_file.extend(h.join().expect("search worker panicked"));
         }
     });
-    per_file.sort_by_key(|(idx, _)| *idx);
+    per_file.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hits = Vec::new();
     for (_, file_hits) in per_file {
         hits.extend(file_hits);
@@ -1797,6 +1838,104 @@ mod tests {
                 ("f6.txt", 3),
             ]
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_streaming_preserves_sorted_order_and_filters() {
+        // search_pattern walks on a producer thread and scans on workers,
+        // so neither walk order nor completion order leaks into the
+        // result: hits stay sorted by path (the old materialized-walk
+        // order) across many directories, with every filter applied.
+        let root = temp_root("search-streaming");
+        // Created deliberately out of sorted order and across dirs.
+        write(&root, "z/b.ts", "needle z\n");
+        write(&root, "a/z.ts", "needle az\n");
+        write(&root, "a/a.ts", "needle aa\n");
+        write(&root, "a/note.txt", "needle txt\n");
+        write(&root, "m/mid.ts", "needle m\n");
+        write(&root, "vendor/v.ts", "needle vendor\n");
+        write(&root, ".gitignore", "ignored.txt\n");
+        write(&root, "ignored.txt", "needle ignored\n");
+        write(&root, ".hidden.txt", "needle hidden\n");
+        write(&root, "node_modules/pkg.js", "needle module\n");
+        write(&root, ".git/config", "needle git\n");
+        let ignored = owned(&["vendor"]);
+        let path_list =
+            |hits: &[SearchHit]| hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>();
+
+        let hits = search_pattern(&root, &ignored, "needle", &SearchOpts::default()).unwrap();
+        assert_eq!(
+            path_list(&hits),
+            vec!["a/a.ts", "a/note.txt", "a/z.ts", "m/mid.ts", "z/b.ts"]
+        );
+
+        let included = SearchOpts {
+            paths_include_glob: Some("a/*.ts"),
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &ignored, "needle", &included).unwrap();
+        assert_eq!(path_list(&hits), vec!["a/a.ts", "a/z.ts"]);
+
+        let excluded = SearchOpts {
+            paths_exclude_glob: Some("a/a.ts"),
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &ignored, "needle", &excluded).unwrap();
+        assert_eq!(
+            path_list(&hits),
+            vec!["a/note.txt", "a/z.ts", "m/mid.ts", "z/b.ts"]
+        );
+
+        let code_only = SearchOpts {
+            restrict_search_to_code_files: true,
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &ignored, "needle", &code_only).unwrap();
+        assert_eq!(
+            path_list(&hits),
+            vec!["a/a.ts", "a/z.ts", "m/mid.ts", "z/b.ts"]
+        );
+
+        // Unfiltered streaming walk: hidden/ignored/module files appear
+        // (but never .git), still in exact sorted path order.
+        let all = SearchOpts {
+            skip_ignored_files: false,
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &ignored, "needle", &all).unwrap();
+        assert_eq!(
+            path_list(&hits),
+            vec![
+                ".hidden.txt",
+                "a/a.ts",
+                "a/note.txt",
+                "a/z.ts",
+                "ignored.txt",
+                "m/mid.ts",
+                "node_modules/pkg.js",
+                "vendor/v.ts",
+                "z/b.ts",
+            ]
+        );
+
+        // Single explicitly named file: include glob still filters it,
+        // but the code-extension restriction does not.
+        let single_miss = SearchOpts {
+            relative_path: Some("z/b.ts"),
+            paths_include_glob: Some("a/*"),
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &ignored, "needle", &single_miss).unwrap();
+        assert!(hits.is_empty());
+        let single_txt = SearchOpts {
+            relative_path: Some("a/note.txt"),
+            restrict_search_to_code_files: true,
+            ..Default::default()
+        };
+        let hits = search_pattern(&root, &ignored, "needle", &single_txt).unwrap();
+        assert_eq!(path_list(&hits), vec!["a/note.txt"]);
+
         fs::remove_dir_all(&root).unwrap();
     }
 
