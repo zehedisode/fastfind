@@ -1853,69 +1853,131 @@ async fn read_limited<R: AsyncRead + Unpin>(pipe: Option<R>, limit: usize) -> (V
     (buf, capped)
 }
 
-fn truncate_to_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
+const SHELL_PRE: &str = "{\"stdout\":";
+const SHELL_MID_ERR: &str = ",\"stderr\":";
+const SHELL_MID_RC: &str = ",\"return_code\":";
+const SHELL_MID_CWD: &str = ",\"cwd\":";
+const SHELL_TRUNCATED: &str = ",\"truncated\":true";
+
+fn char_len_fast(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
     }
-    s.chars().take(max).collect()
 }
 
+/// Borrowed char prefix of `s` (whose char count is already known),
+/// so truncation allocates nothing.
+fn char_prefix(s: &str, raw_len: usize, max: usize) -> &str {
+    if max >= raw_len {
+        return s;
+    }
+    if s.is_ascii() {
+        &s[..max]
+    } else {
+        match s.char_indices().nth(max) {
+            Some((i, _)) => &s[..i],
+            None => s,
+        }
+    }
+}
+
+fn render_shell_json(
+    stdout: &str,
+    stderr: Option<&str>,
+    return_code: &str,
+    cwd: &str,
+    truncated: bool,
+) -> String {
+    let mut out = String::with_capacity(
+        stdout.len() + stderr.map_or(4, str::len) + cwd.len() + return_code.len() + 64,
+    );
+    out.push_str(SHELL_PRE);
+    push_json_string(&mut out, stdout);
+    out.push_str(SHELL_MID_ERR);
+    match stderr {
+        Some(s) => push_json_string(&mut out, s),
+        None => out.push_str("null"),
+    }
+    out.push_str(SHELL_MID_RC);
+    out.push_str(return_code);
+    out.push_str(SHELL_MID_CWD);
+    push_json_string(&mut out, cwd);
+    if truncated {
+        out.push_str(SHELL_TRUNCATED);
+    }
+    out.push('}');
+    out
+}
+
+/// Render the shell result in one pass, exactly as the old
+/// Value-tree build did: no clone, no full serialization + rescan
+/// on the capped path, and no allocated truncations. The fit
+/// decision uses cheap raw-char bounds (a JSON string expands a
+/// char to at most 6) and only counts exact serialized chars in
+/// the borderline band. The truncated budget split (including
+/// its raw-char proportionality and base overhead) is unchanged.
 fn format_shell_result(
-    stdout: String,
-    stderr: Option<String>,
+    stdout: &str,
+    stderr: Option<&str>,
     return_code: i32,
     work_dir: &Path,
     capped: bool,
     limit: usize,
 ) -> String {
-    let stderr_val = match &stderr {
-        Some(s) => Value::String(s.clone()),
-        None => Value::Null,
+    let cwd_cow = work_dir.to_string_lossy();
+    let cwd: &str = &cwd_cow;
+    let rc = return_code.to_string();
+    let skeleton = SHELL_PRE.len()
+        + SHELL_MID_ERR.len()
+        + SHELL_MID_RC.len()
+        + rc.len()
+        + SHELL_MID_CWD.len()
+        + json_string_chars(cwd)
+        + 1; // closing brace
+    let out_len = char_len_fast(stdout);
+    let err_len = stderr.map(char_len_fast).unwrap_or(0);
+    let fits = if capped {
+        false
+    } else {
+        let lower = skeleton + 2 + out_len + if stderr.is_some() { 2 + err_len } else { 4 };
+        let upper = skeleton
+            + 2
+            + out_len.saturating_mul(6)
+            + if stderr.is_some() {
+                2 + err_len.saturating_mul(6)
+            } else {
+                4
+            };
+        if upper <= limit {
+            true
+        } else if lower > limit {
+            false
+        } else {
+            skeleton
+                + json_string_chars(stdout)
+                + match stderr {
+                    Some(s) => json_string_chars(s),
+                    None => 4,
+                }
+                <= limit
+        }
     };
-    let full = json!({
-        "stdout": stdout,
-        "stderr": stderr_val,
-        "return_code": return_code,
-        "cwd": work_dir
-    });
-    let full_str = full.to_string();
-    if !capped && full_str.chars().count() <= limit {
-        return full_str;
+    if fits {
+        return render_shell_json(stdout, stderr, &rc, cwd, false);
     }
-    let empty_err = match &stderr {
-        Some(_) => Value::String(String::new()),
-        None => Value::Null,
-    };
-    let base = json!({
-        "stdout": "",
-        "stderr": empty_err,
-        "return_code": return_code,
-        "cwd": work_dir,
-        "truncated": true
-    });
-    let overhead = base.to_string().chars().count();
+    let overhead = skeleton + SHELL_TRUNCATED.len() + 2 + if stderr.is_some() { 2 } else { 4 };
     let budget = limit.saturating_sub(overhead);
-    let out_len = stdout.chars().count();
-    let err_len = stderr.as_ref().map(|s| s.chars().count()).unwrap_or(0);
     let total = out_len + err_len;
     let out_budget = budget
         .saturating_mul(out_len)
         .checked_div(total)
         .unwrap_or(0);
     let err_budget = budget.saturating_sub(out_budget);
-    let stdout = truncate_to_chars(&stdout, out_budget);
-    let stderr_val = match stderr {
-        Some(ref s) => Value::String(truncate_to_chars(s, err_budget)),
-        None => Value::Null,
-    };
-    json!({
-        "stdout": stdout,
-        "stderr": stderr_val,
-        "return_code": return_code,
-        "cwd": work_dir,
-        "truncated": true
-    })
-    .to_string()
+    let stdout = char_prefix(stdout, out_len, out_budget);
+    let stderr = stderr.map(|s| char_prefix(s, err_len, err_budget));
+    render_shell_json(stdout, stderr, &rc, cwd, true)
 }
 
 /// Render one display-line range of text exactly as the old
@@ -3926,8 +3988,8 @@ impl Engine {
         };
         let return_code = status.code().unwrap_or(-1);
         Ok(format_shell_result(
-            stdout,
-            stderr,
+            &stdout,
+            stderr.as_deref(),
             return_code,
             &work_dir,
             out_capped || err_capped,
@@ -4178,6 +4240,17 @@ fn format_hit(hit: &fsutil::SearchHit) -> String {
 /// Char count of `s` serialized as a JSON string (quotes included and
 /// escapes expanded), matching serde_json exactly.
 fn json_string_chars(s: &str) -> usize {
+    if s.is_ascii() {
+        let mut n = 2;
+        for &b in s.as_bytes() {
+            n += match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            };
+        }
+        return n;
+    }
     let mut n = 2;
     for c in s.chars() {
         n += match c {
@@ -4229,7 +4302,35 @@ fn within_limit(s: &str, limit: usize) -> bool {
 }
 
 fn push_json_string(out: &mut String, s: &str) {
-    out.push_str(&serde_json::to_string(s).expect("serializing a string cannot fail"));
+    // Direct chunked escaping (same bytes as serde_json for a
+    // string: quote/backslash and the named controls, \u00XX for
+    // the other controls, multibyte UTF-8 copied raw) without an
+    // intermediate serialized String per value.
+    out.push('"');
+    let mut start = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let esc: &str = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => {
+                out.push_str(&s[start..i]);
+                out.push_str(&format!("\\u{:04x}", b));
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(esc);
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
 }
 
 /// Render a list_dir result exactly as the old serde_json::Value build
@@ -5524,6 +5625,144 @@ mod tests {
         assert!(v["cwd"].is_string());
         assert!(v["stdout"].as_str().unwrap().len() < 5000);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn format_shell_result_matches_serde_oracle() {
+        // The direct string writer and the ASCII char counter must
+        // match serde byte-for-byte / char-for-char on all bytes.
+        let all_ascii: String = (0u8..128).map(char::from).collect();
+        let mut rendered = String::new();
+        push_json_string(&mut rendered, &all_ascii);
+        assert_eq!(rendered, serde_json::to_string(&all_ascii).unwrap());
+        assert_eq!(
+            json_string_chars(&all_ascii),
+            serde_json::to_string(&all_ascii).unwrap().chars().count()
+        );
+        let uni = "\u{80}éş😀\u{2028} \u{7f}";
+        let mut rendered = String::new();
+        push_json_string(&mut rendered, uni);
+        assert_eq!(rendered, serde_json::to_string(uni).unwrap());
+        assert_eq!(
+            json_string_chars(uni),
+            serde_json::to_string(uni).unwrap().chars().count()
+        );
+        fn trunc(s: &str, max: usize) -> String {
+            if s.chars().count() <= max {
+                s.to_string()
+            } else {
+                s.chars().take(max).collect()
+            }
+        }
+        fn old(
+            stdout: &str,
+            stderr: Option<&str>,
+            return_code: i32,
+            cwd: &Path,
+            capped: bool,
+            limit: usize,
+        ) -> String {
+            let stderr_val = match stderr {
+                Some(s) => Value::String(s.to_string()),
+                None => Value::Null,
+            };
+            let full = json!({
+                "stdout": stdout,
+                "stderr": stderr_val,
+                "return_code": return_code,
+                "cwd": cwd
+            });
+            let full_str = full.to_string();
+            if !capped && full_str.chars().count() <= limit {
+                return full_str;
+            }
+            let empty_err = match stderr {
+                Some(_) => Value::String(String::new()),
+                None => Value::Null,
+            };
+            let base = json!({
+                "stdout": "",
+                "stderr": empty_err,
+                "return_code": return_code,
+                "cwd": cwd,
+                "truncated": true
+            });
+            let overhead = base.to_string().chars().count();
+            let budget = limit.saturating_sub(overhead);
+            let out_len = stdout.chars().count();
+            let err_len = stderr.map(|s| s.chars().count()).unwrap_or(0);
+            let total = out_len + err_len;
+            let out_budget = budget
+                .saturating_mul(out_len)
+                .checked_div(total)
+                .unwrap_or(0);
+            let err_budget = budget.saturating_sub(out_budget);
+            let stderr_val = match stderr {
+                Some(s) => Value::String(trunc(s, err_budget)),
+                None => Value::Null,
+            };
+            json!({
+                "stdout": trunc(stdout, out_budget),
+                "stderr": stderr_val,
+                "return_code": return_code,
+                "cwd": cwd,
+                "truncated": true
+            })
+            .to_string()
+        }
+        let cwd = Path::new("/tmp/pr oj/üñï");
+        let outputs: Vec<String> = vec![
+            String::new(),
+            "hello".to_string(),
+            "a".repeat(500),
+            "\"\\\n\t\r\u{8}\u{c}\u{0}\u{1}\u{1f}é ş😀".repeat(20),
+            "ş😀x".repeat(200),
+            "line\n".repeat(200),
+        ];
+        let stderrs: Vec<Option<String>> = vec![
+            None,
+            Some(String::new()),
+            Some("oops \"x\"\n".to_string()),
+            Some("e".repeat(400)),
+        ];
+        let limits = [
+            0usize,
+            1,
+            40,
+            60,
+            70,
+            80,
+            90,
+            100,
+            120,
+            300,
+            1000,
+            150_000,
+            usize::MAX,
+        ];
+        for stdout in &outputs {
+            for stderr in &stderrs {
+                for capped in [false, true] {
+                    for limit in limits {
+                        for rc in [0, -1, 123] {
+                            let new = format_shell_result(
+                                stdout,
+                                stderr.as_deref(),
+                                rc,
+                                cwd,
+                                capped,
+                                limit,
+                            );
+                            let expected = old(stdout, stderr.as_deref(), rc, cwd, capped, limit);
+                            assert_eq!(
+                                new, expected,
+                                "stdout={stdout:?} stderr={stderr:?} rc={rc} capped={capped} limit={limit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
