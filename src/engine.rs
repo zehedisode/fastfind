@@ -3293,12 +3293,12 @@ impl Engine {
             affected_files.len()
         );
         let limit = max_chars(max_answer_chars);
+        let by_file = group_occurrences_by_file(&selected, &affected_files);
         if dry_run {
             let mut preview = format!(
                 "{header} DRY RUN - no changes were applied.\nRe-issue with dry_run=False to replace all of them, or additionally pass occurrence_ids with the ids of the occurrences to replace."
             );
-            for path in &affected_files {
-                let occs: Vec<&&Occurrence> = selected.iter().filter(|o| &o.rel == path).collect();
+            for (path, occs) in &by_file {
                 preview.push_str(&format!("\n\n{path} ({} occurrence(s)):", occs.len()));
                 for o in occs {
                     let location = if o.start_line == o.end_line {
@@ -3325,9 +3325,8 @@ impl Engine {
                     return Ok(candidate);
                 }
                 let mut counts = Map::new();
-                for path in &affected_files {
-                    let c = selected.iter().filter(|o| &o.rel == path).count();
-                    counts.insert(path.clone(), json!(c));
+                for (path, occs) in &by_file {
+                    counts.insert(path.clone(), json!(occs.len()));
                 }
                 let candidate = format!(
                     "{header}\nOccurrence counts per file:\n{}",
@@ -3339,15 +3338,6 @@ impl Engine {
                 return Ok(header);
             }
             return Ok(preview);
-        }
-        let mut by_file: Vec<(String, Vec<&Occurrence>)> = Vec::new();
-        for path in &affected_files {
-            let occs: Vec<&Occurrence> = selected
-                .iter()
-                .filter(|o| &o.rel == path)
-                .copied()
-                .collect();
-            by_file.push((path.clone(), occs));
         }
         // Tüm dosyaların yeni içeriğini önce doğrula, sonra yaz.
         let mut prepared: Vec<(String, PathBuf, String, usize)> = Vec::new();
@@ -3562,6 +3552,29 @@ struct Occurrence {
     end_char: u32,
     matched: String,
     replacement: String,
+}
+
+fn group_occurrences_by_file<'a>(
+    selected: &[&'a Occurrence],
+    affected_files: &[String],
+) -> Vec<(String, Vec<&'a Occurrence>)> {
+    // One hash-indexed pass keeps the sorted file order and the in-file
+    // occurrence order. Per-file filter scans were O(files x occurrences)
+    // rescans of every large Occurrence struct.
+    let mut groups: Vec<(String, Vec<&'a Occurrence>)> = affected_files
+        .iter()
+        .map(|p| (p.clone(), Vec::new()))
+        .collect();
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(groups.len());
+    for (i, p) in affected_files.iter().enumerate() {
+        index.insert(p.as_str(), i);
+    }
+    for o in selected {
+        if let Some(&i) = index.get(o.rel.as_str()) {
+            groups[i].1.push(o);
+        }
+    }
+    groups
 }
 
 fn select_occurrences<'a>(
@@ -4275,6 +4288,54 @@ mod tests {
         assert!(err.to_string().contains("$!2"), "{err:#}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "foo bar\n");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn group_occurrences_by_file_preserves_sorted_file_and_in_file_order() {
+        let mk = |id: &str, rel: &str| Occurrence {
+            id: id.to_string(),
+            rel: rel.to_string(),
+            start: 0,
+            end: 3,
+            start_line: 0,
+            start_char: 0,
+            end_line: 0,
+            end_char: 3,
+            matched: "foo".to_string(),
+            replacement: "bar".to_string(),
+        };
+        let occs: Vec<Occurrence> = [
+            mk("b0", "b.ts"),
+            mk("a0", "a.ts"),
+            mk("b1", "b.ts"),
+            mk("c0", "c.ts"),
+            mk("a1", "a.ts"),
+        ]
+        .into_iter()
+        .collect();
+        let selected: Vec<&Occurrence> = occs.iter().collect();
+        let affected: Vec<String> = ["a.ts", "b.ts", "c.ts", "d.ts"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let groups = group_occurrences_by_file(&selected, &affected);
+        let got: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|(p, os)| (p.as_str(), os.iter().map(|o| o.id.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a.ts", vec!["a0", "a1"]),
+                ("b.ts", vec!["b0", "b1"]),
+                ("c.ts", vec!["c0"]),
+                ("d.ts", Vec::new()),
+            ]
+        );
+        // Bos secimde tum gruplar bos kalir (eski filter yolu ile ayni).
+        let empty = group_occurrences_by_file(&[], &affected);
+        assert_eq!(empty.len(), 4);
+        assert!(empty.iter().all(|(_, os)| os.is_empty()));
     }
 
     #[test]
