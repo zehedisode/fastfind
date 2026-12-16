@@ -2096,9 +2096,20 @@ impl Engine {
             return Ok("[]".to_string());
         }
 
+        let limit = max_chars(max_answer_chars);
         let mut output_items: Vec<Value> = Vec::new();
         let mut summary: Vec<(String, Vec<String>)> = Vec::new();
+        let mut summary_index: HashMap<String, usize> = HashMap::new();
         let mut info_targets: Vec<(usize, PathBuf, u32, u32)> = Vec::new();
+        // Pre-info serialized size ("[" + items + "," + "]") tracked per
+        // item. Once it passes limit the answer is the shortened summary
+        // (hover info can only add chars), so dict building — body slices
+        // included — and hover lookups stop; the loop only completes
+        // summary/match_count, which both fallbacks need.
+        let mut full_buf = String::from("[");
+        let mut est_chars: usize = 1;
+        let mut over_limit = false;
+        let mut match_count: i64 = 0;
         for fs in &file_symbols {
             let found = symbols::find_matching(
                 &fs.nodes,
@@ -2109,6 +2120,11 @@ impl Engine {
             );
             let text = fs.text.as_deref().unwrap_or("");
             for f in found {
+                match_count += 1;
+                summary_push(&mut summary, &mut summary_index, &fs.rel, &f.name_path);
+                if over_limit {
+                    continue;
+                }
                 let dict = symbols::found_to_dict(&f, &fs.rel, text, depth, include_body);
                 if include_info && !include_body {
                     info_targets.push((
@@ -2118,38 +2134,47 @@ impl Engine {
                         f.node.selection.start_char,
                     ));
                 }
-                if let Some(entry) = summary.iter_mut().find(|(r, _)| r == &fs.rel) {
-                    entry.1.push(f.name_path.clone());
-                } else {
-                    summary.push((fs.rel.clone(), vec![f.name_path.clone()]));
+                let piece = dict.to_string();
+                est_chars += piece.chars().count() + usize::from(!output_items.is_empty());
+                if !output_items.is_empty() {
+                    full_buf.push(',');
                 }
+                full_buf.push_str(&piece);
                 output_items.push(dict);
+                if est_chars + 1 > limit {
+                    over_limit = true;
+                }
             }
         }
-        if max_matches > 0 && output_items.len() as i64 > max_matches {
+        if max_matches > 0 && match_count > max_matches {
             let mut m = Map::new();
             for (rel, paths) in &summary {
                 m.insert(rel.clone(), json!(paths));
             }
             bail!(
                 "Matched {}>max_matches={} symbols.\n{}",
-                output_items.len(),
+                match_count,
                 max_matches,
                 Value::Object(m)
             );
         }
-        for (idx, abs, line, ch) in info_targets {
-            let text = fs::read_to_string(&abs).unwrap_or_default();
-            if let Some(info) = hover_info(&st, &abs, &text, line, ch).await
-                && let Some(obj) = output_items.get_mut(idx).and_then(|v| v.as_object_mut())
-            {
-                obj.insert("info".to_string(), json!(info));
-            }
+        if !over_limit && info_targets.is_empty() {
+            full_buf.push(']');
+            return Ok(full_buf);
         }
-        let full = Value::Array(output_items).to_string();
-        let limit = max_chars(max_answer_chars);
-        if full.chars().count() <= limit {
-            return Ok(full);
+        if !over_limit {
+            for (idx, abs, line, ch) in info_targets {
+                let text = fs::read_to_string(&abs).unwrap_or_default();
+                if let Some(info) = hover_info(&st, &abs, &text, line, ch).await
+                    && let Some(obj) = output_items.get_mut(idx).and_then(|v| v.as_object_mut())
+                {
+                    obj.insert("info".to_string(), json!(info));
+                }
+            }
+            let full = Value::Array(output_items).to_string();
+            if full.chars().count() <= limit {
+                return Ok(full);
+            }
         }
         let mut short_map = Map::new();
         for (rel, paths) in &summary {
@@ -3574,6 +3599,22 @@ fn json_string_chars(s: &str) -> usize {
     n
 }
 
+/// Append to the per-file summary (first-seen file order) via a hash
+/// index instead of a linear scan per match.
+fn summary_push(
+    summary: &mut Vec<(String, Vec<String>)>,
+    index: &mut HashMap<String, usize>,
+    rel: &str,
+    name_path: &str,
+) {
+    if let Some(&i) = index.get(rel) {
+        summary[i].1.push(name_path.to_string());
+    } else {
+        index.insert(rel.to_string(), summary.len());
+        summary.push((rel.to_string(), vec![name_path.to_string()]));
+    }
+}
+
 fn within_limit(s: &str, limit: usize) -> bool {
     s.len() <= limit || s.chars().take(limit + 1).count() <= limit
 }
@@ -4704,6 +4745,41 @@ mod tests {
             counts
         );
         assert_eq!(format_reference_items(&items, 10), "Found 5 references.");
+    }
+
+    #[test]
+    fn summary_push_groups_interleaved_files_in_first_seen_order() {
+        let mut summary: Vec<(String, Vec<String>)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for (rel, np) in [
+            ("b.ts", "B/run"),
+            ("a.ts", "A"),
+            ("b.ts", "B/other"),
+            ("c.ts", "C"),
+            ("a.ts", "A/second"),
+            ("b.ts", "B/run"),
+        ] {
+            summary_push(&mut summary, &mut index, rel, np);
+        }
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "b.ts".to_string(),
+                    vec![
+                        "B/run".to_string(),
+                        "B/other".to_string(),
+                        "B/run".to_string()
+                    ]
+                ),
+                (
+                    "a.ts".to_string(),
+                    vec!["A".to_string(), "A/second".to_string()]
+                ),
+                ("c.ts".to_string(), vec!["C".to_string()]),
+            ]
+        );
+        assert_eq!(index.len(), 3);
     }
 
     #[test]
