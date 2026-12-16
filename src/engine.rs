@@ -116,6 +116,19 @@ fn build_symbol_counts(cache: &HashMap<PathBuf, CacheEntry>) -> HashMap<(String,
 /// Dosya listesi onbellegi: rel dizin anahtari ("" = tum proje) ->
 /// uzanti imzasi + dosyalar + dizin damgalari + ignore dosyasi
 /// damgalari (.gitignore icerik duzenlemesi dizin mtime'ini degistirmez).
+/// Dosya-listesi onbelleginde tutulacak en fazla anahtar sayisi. Her
+/// girdi tam bir dosya listesi + damgalar tutar; sinirsiz buyume
+/// uzun omurlu daemon'da bellek sizar (line_cache ile ayni desen:
+/// sinir asilinca tumu bosaltilir, sicak yolda yeniden dolar).
+const MAX_FILE_LIST_CACHE_ENTRIES: usize = 32;
+
+fn cache_insert_bounded<K: Eq + std::hash::Hash, V>(cache: &mut HashMap<K, V>, key: K, value: V) {
+    if cache.len() >= MAX_FILE_LIST_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
+
 struct SymbolFilesCache {
     extensions: Vec<String>,
     files: Vec<PathBuf>,
@@ -1086,7 +1099,8 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
     let (files, dirs, ignore_stamps) =
         refs::walk_files_and_dirs(&state.project.root, &start, state.project.ignored(), &exts)?;
     if let Ok(mut cache) = state.symbol_files_cache.lock() {
-        cache.insert(
+        cache_insert_bounded(
+            &mut cache,
             key,
             SymbolFilesCache {
                 extensions: exts.clone(),
@@ -1177,7 +1191,8 @@ fn collect_list_dir_entries(
     )
     .ok()?;
     if let Ok(mut cache) = state.list_dir_cache.lock() {
-        cache.insert(
+        cache_insert_bounded(
+            &mut cache,
             key,
             ListDirCache {
                 ignored: ignored_sig,
@@ -1238,7 +1253,8 @@ fn collect_find_files(
     let (files, dirs, ignore_stamps) =
         refs::walk_find_files_and_dirs(root, &start, state.project.ignored(), skip_ignored)?;
     if let Ok(mut cache) = state.find_files_cache.lock() {
-        cache.insert(
+        cache_insert_bounded(
+            &mut cache,
             key,
             FindFilesCache {
                 ignored: ignored_sig,
@@ -6038,6 +6054,42 @@ mod tests {
             collect_symbol_files(&st, "src/lib").unwrap(),
             fresh_dir(&st, "src/lib")
         );
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_list_caches_stay_bounded_and_stay_correct() {
+        // Uzun omurlu daemon'da cok sayida farkli dizin sorgulanirsa
+        // dosya-listesi onbellegleri sinirsiz buyumemeli; bosalma
+        // sonrasi sonuclar taze yuruyusle birebir kalmali.
+        let root = test_temp_dir("filelist-bounds");
+        for i in 0..40 {
+            let dir = root.join(format!("d{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("a.ts"), "export const a = 1;\n").unwrap();
+        }
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        for i in 0..40 {
+            let rel = format!("d{i:02}");
+            assert!(collect_list_dir_entries(&st, &rel, false, true).is_some());
+            assert!(collect_find_files(&st, &rel, true).unwrap().is_some());
+            assert!(!collect_symbol_files(&st, &rel).unwrap().is_empty());
+        }
+        assert!(st.symbol_files_cache.lock().unwrap().len() <= MAX_FILE_LIST_CACHE_ENTRIES);
+        assert!(st.find_files_cache.lock().unwrap().len() <= MAX_FILE_LIST_CACHE_ENTRIES);
+        assert!(st.list_dir_cache.lock().unwrap().len() <= MAX_FILE_LIST_CACHE_ENTRIES);
+        // Bosalma sonrasi da sonuclar dogru (sicak yol yeniden dolar).
+        let fresh = fsutil::find_files(&st.project.root, "*.ts", "d00", true, &[]).unwrap();
+        let out = engine.find_file("*.ts", "d00", true).await.unwrap();
+        let got: Vec<String> = serde_json::from_str::<Value>(&out).unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got, fresh);
         engine.shutdown().await;
         fs::remove_dir_all(&root).unwrap();
     }
