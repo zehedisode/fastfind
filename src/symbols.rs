@@ -1,4 +1,5 @@
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 use crate::edits::{range_to_bytes, range_to_bytes_with_starts};
 
@@ -391,18 +392,37 @@ fn pos_gt(a_line: u32, a_char: u32, b_line: u32, b_char: u32) -> bool {
     (a_line, a_char) > (b_line, b_char)
 }
 
+struct Best<'a> {
+    span: u64,
+    node: &'a SymbolNode,
+    path: Vec<(&'a [SymbolNode], usize)>,
+}
+
+fn finish_best<'a>(best: Option<Best<'a>>) -> Option<FoundSymbol<'a>> {
+    best.map(|b| {
+        let mut components: Vec<(&str, Option<usize>)> = Vec::with_capacity(b.path.len());
+        for (nodes, idx) in b.path {
+            let name = &nodes[idx].name;
+            let total = nodes.iter().filter(|n| n.name == *name).count();
+            let seen = nodes[..idx].iter().filter(|n| n.name == *name).count();
+            let overload_idx = if total > 1 { Some(seen) } else { None };
+            components.push((name.as_str(), overload_idx));
+        }
+        let name_path = name_path_of(&components);
+        FoundSymbol {
+            node: b.node,
+            name_path,
+            components,
+        }
+    })
+}
+
 /// Innermost symbol whose full range contains (line, character); ties go to the deeper/later symbol.
 pub fn deepest_containing<'a>(
     roots: &'a [SymbolNode],
     line: u32,
     character: u32,
 ) -> Option<FoundSymbol<'a>> {
-    struct Best<'a> {
-        span: u64,
-        node: &'a SymbolNode,
-        path: Vec<(&'a [SymbolNode], usize)>,
-    }
-
     fn walk<'a>(
         nodes: &'a [SymbolNode],
         prefix: &mut Vec<(&'a [SymbolNode], usize)>,
@@ -437,25 +457,97 @@ pub fn deepest_containing<'a>(
         }
     }
 
-    let mut best: Option<Best<'a>> = None;
+    let mut best: Option<Best> = None;
     let mut prefix = Vec::new();
     walk(roots, &mut prefix, line, character, &mut best);
-    best.map(|b| {
-        let mut components: Vec<(&str, Option<usize>)> = Vec::with_capacity(b.path.len());
-        for (nodes, idx) in b.path {
-            let name = &nodes[idx].name;
-            let total = nodes.iter().filter(|n| n.name == *name).count();
-            let seen = nodes[..idx].iter().filter(|n| n.name == *name).count();
-            let overload_idx = if total > 1 { Some(seen) } else { None };
-            components.push((name.as_str(), overload_idx));
+    finish_best(best)
+}
+
+/// Validated index for repeated deepest_containing queries over one
+/// file's symbol tree. Validation requires siblings sorted by start
+/// position and every child range inside its parent (true for LSP
+/// document symbols and the native parsers); then a query can break
+/// at the first sibling starting after the point and skip subtrees
+/// of non-containing nodes, visiting only ancestors' earlier
+/// siblings. Candidate set and preorder are unchanged, so results
+/// match deepest_containing exactly. Returns None when the tree
+/// does not satisfy the invariants; callers fall back to the scan.
+pub struct ContainingIndex {
+    roots: Arc<Vec<SymbolNode>>,
+}
+
+impl ContainingIndex {
+    pub fn new(roots: Arc<Vec<SymbolNode>>) -> Option<Self> {
+        fn valid(nodes: &[SymbolNode], parent: Option<&LspRange>) -> bool {
+            let mut prev_start: Option<(u32, u32)> = None;
+            for node in nodes {
+                let start = (node.range.start_line, node.range.start_char);
+                if prev_start.is_some_and(|p| start < p) {
+                    return false;
+                }
+                prev_start = Some(start);
+                if let Some(parent) = parent {
+                    let end = (node.range.end_line, node.range.end_char);
+                    let p_end = (parent.end_line, parent.end_char);
+                    if start < (parent.start_line, parent.start_char) || end > p_end {
+                        return false;
+                    }
+                }
+                if !valid(&node.children, Some(&node.range)) {
+                    return false;
+                }
+            }
+            true
         }
-        let name_path = name_path_of(&components);
-        FoundSymbol {
-            node: b.node,
-            name_path,
-            components,
+        if valid(&roots, None) {
+            Some(Self { roots })
+        } else {
+            None
         }
-    })
+    }
+
+    pub fn find(&self, line: u32, character: u32) -> Option<FoundSymbol<'_>> {
+        fn walk<'a>(
+            nodes: &'a [SymbolNode],
+            prefix: &mut Vec<(&'a [SymbolNode], usize)>,
+            line: u32,
+            character: u32,
+            best: &mut Option<Best<'a>>,
+        ) {
+            for (idx, node) in nodes.iter().enumerate() {
+                let r = node.range;
+                if pos_gt(r.start_line, r.start_char, line, character) {
+                    break;
+                }
+                prefix.push((nodes, idx));
+                let before_end = !pos_gt(line, character, r.end_line, r.end_char);
+                if before_end {
+                    let span = (r.end_line.saturating_sub(r.start_line) as u64) * 1_000_000
+                        + r.end_char.saturating_sub(r.start_char) as u64;
+                    let better = match best {
+                        Some(b) => span < b.span,
+                        None => true,
+                    };
+                    if better {
+                        *best = Some(Best {
+                            span,
+                            node,
+                            path: prefix.clone(),
+                        });
+                    }
+                    if !node.children.is_empty() {
+                        walk(&node.children, prefix, line, character, best);
+                    }
+                }
+                prefix.pop();
+            }
+        }
+
+        let mut best: Option<Best> = None;
+        let mut prefix = Vec::new();
+        walk(&self.roots, &mut prefix, line, character, &mut best);
+        finish_best(best)
+    }
 }
 
 pub fn group_symbol_dicts(
@@ -890,5 +982,122 @@ mod tests {
         let f = deepest_containing(&roots, 0, 7).unwrap();
         assert_eq!(f.name_path, "Foo");
         assert!(deepest_containing(&roots, 50, 0).is_none());
+    }
+
+    #[test]
+    fn containing_index_matches_deepest_containing() {
+        fn node(
+            name: &str,
+            kind: u32,
+            sl: u32,
+            sc: u32,
+            el: u32,
+            ec: u32,
+            children: Vec<SymbolNode>,
+        ) -> SymbolNode {
+            SymbolNode {
+                name: name.to_string(),
+                kind,
+                range: LspRange {
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: el,
+                    end_char: ec,
+                },
+                selection: LspRange {
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: sl,
+                    end_char: sc + 1,
+                },
+                children,
+                detail: None,
+            }
+        }
+        // Valid tree: nested classes/methods, duplicate names
+        // (overloads), overlapping siblings with an exact-span tie.
+        let roots = std::sync::Arc::new(vec![
+            node(
+                "Foo",
+                5,
+                0,
+                0,
+                20,
+                1,
+                vec![
+                    node(
+                        "bar",
+                        6,
+                        1,
+                        2,
+                        5,
+                        1,
+                        vec![node("deep", 6, 2, 4, 3, 1, vec![])],
+                    ),
+                    node("bar", 6, 6, 2, 9, 1, vec![]),
+                    node("baz", 6, 10, 2, 14, 1, vec![]),
+                ],
+            ),
+            node(
+                "Wide",
+                5,
+                21,
+                0,
+                30,
+                1,
+                vec![
+                    node("overlap_a", 6, 22, 0, 27, 5, vec![]),
+                    node("overlap_b", 6, 24, 0, 27, 5, vec![]),
+                    node("tie_b", 6, 24, 0, 27, 5, vec![]),
+                ],
+            ),
+        ]);
+        let index = ContainingIndex::new(roots.clone()).expect("valid tree");
+        for line in 0..=32u32 {
+            for ch in [0u32, 1, 4, 5, 10] {
+                let fast = index.find(line, ch);
+                let slow = deepest_containing(&roots, line, ch);
+                match (&fast, &slow) {
+                    (None, None) => {}
+                    (Some(f), Some(s)) => {
+                        assert!(std::ptr::eq(f.node, s.node), "node mismatch at {line}:{ch}");
+                        assert_eq!(f.name_path, s.name_path, "path at {line}:{ch}");
+                        assert_eq!(f.components, s.components, "components at {line}:{ch}");
+                    }
+                    _ => panic!("existence mismatch at {line}:{ch}: {fast:?} vs {slow:?}"),
+                }
+            }
+        }
+        // Empty tree is valid and finds nothing.
+        let empty = ContainingIndex::new(std::sync::Arc::new(vec![])).unwrap();
+        assert!(empty.find(0, 0).is_none());
+        // Unsorted siblings: rejected (caller falls back to the scan).
+        let unsorted = std::sync::Arc::new(vec![
+            node("B", 5, 10, 0, 12, 1, vec![]),
+            node("A", 5, 0, 0, 5, 1, vec![]),
+        ]);
+        assert!(ContainingIndex::new(unsorted).is_none());
+        // Child escaping its parent: rejected.
+        let escaping = std::sync::Arc::new(vec![node(
+            "P",
+            5,
+            0,
+            0,
+            10,
+            1,
+            vec![node("C", 6, 5, 0, 11, 1, vec![])],
+        )]);
+        assert!(ContainingIndex::new(escaping).is_none());
+        // Child starting before its parent: rejected.
+        let early = std::sync::Arc::new(vec![node(
+            "P",
+            5,
+            5,
+            0,
+            20,
+            1,
+            vec![node("C", 6, 0, 0, 8, 1, vec![])],
+        )]);
+        assert!(ContainingIndex::new(early).is_none());
     }
 }

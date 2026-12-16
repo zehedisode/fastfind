@@ -1296,6 +1296,7 @@ async fn format_reference_locations(
     let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let mut lines_cache: HashMap<PathBuf, Arc<Vec<String>>> = HashMap::new();
     let mut symbol_cache: HashMap<PathBuf, Arc<Vec<SymbolNode>>> = HashMap::new();
+    let mut index_cache: HashMap<PathBuf, Option<symbols::ContainingIndex>> = HashMap::new();
     let mut items: Vec<RefItem> = Vec::new();
     let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
 
@@ -1350,7 +1351,15 @@ async fn format_reference_locations(
             .get(loc_range.start_line as usize)
             .map(|s| s.trim())
             .unwrap_or("");
-        let owner = symbols::deepest_containing(&nodes, loc_range.start_line, loc_range.start_char);
+        if !index_cache.contains_key(&loc_path) {
+            let index = symbols::ContainingIndex::new(nodes.clone());
+            index_cache.insert(loc_path.clone(), index);
+        }
+        let owner = match index_cache.get(&loc_path) {
+            Some(Some(index)) => index.find(loc_range.start_line, loc_range.start_char),
+            _ => symbols::deepest_containing(&nodes, loc_range.start_line, loc_range.start_char),
+        };
+
         let (owner_name_path, owner_kind, owner_range, is_file_fallback) = match &owner {
             Some(f) => (f.name_path.clone(), f.node.kind, f.node.range, false),
             None => {
