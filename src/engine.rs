@@ -3255,29 +3255,7 @@ impl Engine {
             }
         }
         let selected: Vec<&Occurrence> = if let Some(ids) = &occurrence_ids {
-            let mut chosen: Vec<&Occurrence> = Vec::new();
-            let mut problems: Vec<String> = Vec::new();
-            let mut seen_ids: HashSet<String> = HashSet::new();
-            for id in ids {
-                if !seen_ids.insert(id.clone()) {
-                    continue;
-                }
-                match occurrences.iter().find(|o| &o.id == id) {
-                    Some(o) => chosen.push(o),
-                    None => problems.push(format!("{id}: unknown occurrence id")),
-                }
-            }
-            if !problems.is_empty() {
-                bail!(
-                    "{} of the given occurrence_ids could not be resolved - NO changes were applied:\n{}\nRe-run with dry_run=True to obtain current occurrence ids.",
-                    problems.len(),
-                    problems.join("\n")
-                );
-            }
-            if chosen.is_empty() {
-                bail!("No occurrences selected");
-            }
-            chosen
+            select_occurrences(&occurrences, ids)?
         } else {
             occurrences.iter().collect()
         };
@@ -3568,6 +3546,41 @@ struct Occurrence {
     end_char: u32,
     matched: String,
     replacement: String,
+}
+
+fn select_occurrences<'a>(
+    occurrences: &'a [Occurrence],
+    ids: &[String],
+) -> Result<Vec<&'a Occurrence>> {
+    // One hash index for all lookups: ids arrive in dry-run order, so a
+    // per-id linear scan is O(ids x occurrences) string compares.
+    let mut by_id: HashMap<&str, &Occurrence> = HashMap::with_capacity(occurrences.len());
+    for o in occurrences {
+        by_id.entry(o.id.as_str()).or_insert(o);
+    }
+    let mut chosen: Vec<&Occurrence> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    for id in ids {
+        if !seen_ids.insert(id.as_str()) {
+            continue;
+        }
+        match by_id.get(id.as_str()) {
+            Some(o) => chosen.push(o),
+            None => problems.push(format!("{id}: unknown occurrence id")),
+        }
+    }
+    if !problems.is_empty() {
+        bail!(
+            "{} of the given occurrence_ids could not be resolved - NO changes were applied:\n{}\nRe-run with dry_run=True to obtain current occurrence ids.",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+    if chosen.is_empty() {
+        bail!("No occurrences selected");
+    }
+    Ok(chosen)
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -4246,6 +4259,48 @@ mod tests {
         assert!(err.to_string().contains("$!2"), "{err:#}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "foo bar\n");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn select_occurrences_order_dedupe_and_unknown() {
+        let mk = |id: &str, start: usize| Occurrence {
+            id: id.to_string(),
+            rel: "a.ts".to_string(),
+            start,
+            end: start + 3,
+            start_line: 0,
+            start_char: 0,
+            end_line: 0,
+            end_char: 3,
+            matched: "foo".to_string(),
+            replacement: "bar".to_string(),
+        };
+        // Duplicate occurrence id in the list: first match wins (old scan semantics).
+        let occs = vec![mk("a:0@1", 30), mk("b:0@2", 40), mk("a:0@1", 99)];
+        let ids: Vec<String> = ["b:0@2", "a:0@1", "b:0@2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let chosen = select_occurrences(&occs, &ids).unwrap();
+        let got: Vec<(&str, usize)> = chosen.iter().map(|o| (o.id.as_str(), o.start)).collect();
+        assert_eq!(got, vec![("b:0@2", 40), ("a:0@1", 30)]);
+        let ids: Vec<String> = ["x:0@9", "a:0@1", "y:0@8", "x:0@9"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = select_occurrences(&occs, &ids).err().unwrap().to_string();
+        assert!(
+            err.contains("2 of the given occurrence_ids could not be resolved"),
+            "{err}"
+        );
+        assert!(err.contains("x:0@9: unknown occurrence id"), "{err}");
+        assert!(err.contains("y:0@8: unknown occurrence id"), "{err}");
+        assert!(
+            err.find("x:0@9").unwrap() < err.find("y:0@8").unwrap(),
+            "{err}"
+        );
+        let err = select_occurrences(&occs, &[]).err().unwrap().to_string();
+        assert_eq!(err, "No occurrences selected");
     }
 
     #[tokio::test]
