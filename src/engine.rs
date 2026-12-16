@@ -2383,22 +2383,28 @@ impl Engine {
         } else {
             depth.max(0)
         };
-        let full = symbols::overview_json(&nodes, effective_depth);
         let limit = max_chars(max_answer_chars);
-        if full.chars().count() <= limit {
+        if effective_depth == 0 {
+            // Depth-0 is the default path: stream the grouped names
+            // straight from the nodes (no Value tree) and fall back to
+            // per-kind counts from the same buckets when over limit.
+            // The old code rebuilt the identical depth-0 JSON a second
+            // time here, behind a prefix that only made it longer.
+            let groups = overview_depth0_buckets(&nodes);
+            if let Some(s) = render_overview_depth0(&groups, "", limit) {
+                return Ok(s);
+            }
+            return Ok(render_overview_counts(&groups));
+        }
+        let full = symbols::overview_json(&nodes, effective_depth);
+        if within_limit(&full, limit) {
             return Ok(full);
         }
-        let depth0 = format!("Depth 0 overview:\n{}", symbols::overview_json(&nodes, 0));
-        if depth0.chars().count() <= limit {
-            return Ok(depth0);
+        let groups = overview_depth0_buckets(&nodes);
+        if let Some(s) = render_overview_depth0(&groups, "Depth 0 overview:\n", limit) {
+            return Ok(s);
         }
-        let mut counts: Map<String, Value> = Map::new();
-        for n in nodes.iter().filter(|n| !symbols::is_low_level(n.kind)) {
-            let k = symbols::symbol_kind_name(n.kind).to_string();
-            let cur = counts.get(&k).and_then(|v| v.as_u64()).unwrap_or(0);
-            counts.insert(k, json!(cur + 1));
-        }
-        Ok(format!("Symbol counts by kind:\n{}", Value::Object(counts)))
+        Ok(render_overview_counts(&groups))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4523,6 +4529,93 @@ fn render_ref_counts(groups: &[RefGroup], prefix: &str, limit: usize) -> Option<
     w.finish()
 }
 
+/// Depth-0 overview buckets: non-low-level root names grouped by kind
+/// name in first-seen order, borrowed from the nodes (no allocation per
+/// symbol beyond the name lists themselves).
+fn overview_depth0_buckets<'a>(
+    roots: &'a [symbols::SymbolNode],
+) -> Vec<(&'static str, Vec<&'a str>)> {
+    let mut groups: Vec<(&'static str, Vec<&'a str>)> = Vec::new();
+    let mut index: HashMap<&'static str, usize> = HashMap::new();
+    for n in roots.iter().filter(|n| !symbols::is_low_level(n.kind)) {
+        let kind = symbols::symbol_kind_name(n.kind);
+        let i = match index.get(kind) {
+            Some(&i) => i,
+            None => {
+                let i = groups.len();
+                index.insert(kind, i);
+                groups.push((kind, Vec::new()));
+                i
+            }
+        };
+        groups[i].1.push(&n.name);
+    }
+    groups
+}
+
+/// Render depth-0 overview buckets exactly as
+/// `symbols::overview_json(roots, 0)` did (kind -> [names], first-seen
+/// kind order), but streamed into one String with char counts tracked
+/// during rendering: returns None as soon as `prefix` + JSON would
+/// exceed `limit`, abandoning the rest instead of building a Value
+/// tree, serializing it, and rescanning it with chars().count().
+fn render_overview_depth0(
+    groups: &[(&'static str, Vec<&str>)],
+    prefix: &str,
+    limit: usize,
+) -> Option<String> {
+    macro_rules! wtry {
+        ($e:expr) => {
+            if !$e {
+                return None;
+            }
+        };
+    }
+    let mut w = TierWriter::new(prefix, limit);
+    wtry!(w.lit("{"));
+    for (gi, (kind, names)) in groups.iter().enumerate() {
+        if gi > 0 {
+            wtry!(w.lit(","));
+        }
+        wtry!(w.json_str(kind));
+        wtry!(w.lit(":["));
+        for (ni, name) in names.iter().enumerate() {
+            if ni > 0 {
+                wtry!(w.lit(","));
+            }
+            wtry!(w.json_str(name));
+        }
+        wtry!(w.lit("]"));
+    }
+    wtry!(w.lit("}"));
+    w.finish()
+}
+
+/// "Symbol counts by kind" fallback rendered from the depth-0 buckets
+/// (same first-seen kind order and JSON shape as the old Value build),
+/// with no per-symbol key allocation.
+fn render_overview_counts(groups: &[(&'static str, Vec<&str>)]) -> String {
+    macro_rules! wtry {
+        ($e:expr) => {
+            if !$e {
+                return String::new();
+            }
+        };
+    }
+    let mut w = TierWriter::new("Symbol counts by kind:\n", usize::MAX);
+    wtry!(w.lit("{"));
+    for (gi, (kind, names)) in groups.iter().enumerate() {
+        if gi > 0 {
+            wtry!(w.lit(","));
+        }
+        wtry!(w.json_str(kind));
+        wtry!(w.lit(":"));
+        wtry!(w.num(names.len() as u64));
+    }
+    wtry!(w.lit("}"));
+    w.finish().unwrap_or_default()
+}
+
 /// Render reference items grouped by file then kind (first-seen order
 /// at both levels), exactly as the old serde_json::Value pipeline did,
 /// but in linear time with hash indexes, a single streamed String, and
@@ -6257,5 +6350,96 @@ mod tests {
         assert!(out.contains("error"), "{out}");
         engine.shutdown().await;
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn overview_depth0_render_matches_overview_json() {
+        fn node(name: &str, kind: u32, children: Vec<symbols::SymbolNode>) -> symbols::SymbolNode {
+            symbols::SymbolNode {
+                name: name.to_string(),
+                kind,
+                range: Default::default(),
+                selection: Default::default(),
+                children,
+                detail: None,
+            }
+        }
+        let cases: Vec<Vec<symbols::SymbolNode>> = vec![
+            vec![],
+            vec![node("only-low-level", 7, vec![])],
+            vec![
+                node("run", 6, vec![]),
+                node("Widget", 5, vec![node("child", 6, vec![])]),
+                node("main", 12, vec![]),
+                node("run2", 6, vec![]),
+                node("türkçe-\u{1f600}", 12, vec![]),
+                node("quote\"back\\slash\nnew\u{1}ctl", 13, vec![]),
+                node("skipme", 7, vec![]),
+                node("Struct1", 23, vec![]),
+            ],
+        ];
+        for roots in &cases {
+            let groups = overview_depth0_buckets(roots);
+            let expected = symbols::overview_json(roots, 0);
+            assert_eq!(
+                render_overview_depth0(&groups, "", usize::MAX),
+                Some(expected.clone())
+            );
+            let n = expected.chars().count();
+            assert_eq!(
+                render_overview_depth0(&groups, "", n),
+                Some(expected.clone()),
+                "exact boundary must fit"
+            );
+            if n > 0 {
+                assert_eq!(render_overview_depth0(&groups, "", n - 1), None);
+            }
+            let prefix = "Depth 0 overview:\n";
+            assert_eq!(
+                render_overview_depth0(&groups, prefix, n + prefix.len()),
+                Some(format!("{prefix}{expected}"))
+            );
+            assert_eq!(
+                render_overview_depth0(&groups, prefix, n + prefix.len() - 1),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn overview_counts_render_matches_value_build() {
+        fn node(name: &str, kind: u32) -> symbols::SymbolNode {
+            symbols::SymbolNode {
+                name: name.to_string(),
+                kind,
+                range: Default::default(),
+                selection: Default::default(),
+                children: Vec::new(),
+                detail: None,
+            }
+        }
+        let roots = vec![
+            node("run", 6),
+            node("Widget", 5),
+            node("main", 12),
+            node("run2", 6),
+            node("skipme", 7),
+            node("run3", 6),
+        ];
+        let mut counts: Map<String, Value> = Map::new();
+        for n in roots.iter().filter(|n| !symbols::is_low_level(n.kind)) {
+            let k = symbols::symbol_kind_name(n.kind).to_string();
+            let cur = counts.get(&k).and_then(|v| v.as_u64()).unwrap_or(0);
+            counts.insert(k, json!(cur + 1));
+        }
+        let expected = format!("Symbol counts by kind:\n{}", Value::Object(counts));
+        assert_eq!(
+            render_overview_counts(&overview_depth0_buckets(&roots)),
+            expected
+        );
+        assert_eq!(
+            render_overview_counts(&overview_depth0_buckets(&[])),
+            "Symbol counts by kind:\n{}"
+        );
     }
 }
