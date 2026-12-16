@@ -31,8 +31,8 @@ fn kill_process_group(pid: Option<u32>) {
 }
 
 use crate::edits::{
-    self, apply_workspace_edit, byte_to_position, position_to_byte, range_to_bytes, replace_text,
-    try_apply_byte_edits,
+    self, apply_workspace_edit, byte_to_position, byte_to_position_with_starts, position_to_byte,
+    range_to_bytes, replace_text, try_apply_byte_edits,
 };
 use crate::fsutil::{self, SearchOpts, WalkOpts};
 use crate::lsp::{self, LspManager};
@@ -2119,13 +2119,21 @@ impl Engine {
                 exclude_kinds,
             );
             let text = fs.text.as_deref().unwrap_or("");
+            // Line starts for body slicing, built once per file on first
+            // body (was: a prefix scan per symbol via range_to_bytes).
+            let mut starts: Option<Vec<usize>> = None;
             for f in found {
                 match_count += 1;
                 summary_push(&mut summary, &mut summary_index, &fs.rel, &f.name_path);
                 if over_limit {
                     continue;
                 }
-                let dict = symbols::found_to_dict(&f, &fs.rel, text, depth, include_body);
+                let dict = if include_body {
+                    let s = starts.get_or_insert_with(|| edits::line_starts(text));
+                    symbols::found_to_dict_with_starts(&f, &fs.rel, text, s, depth, include_body)
+                } else {
+                    symbols::found_to_dict(&f, &fs.rel, text, depth, include_body)
+                };
                 if include_info && !include_body {
                     info_targets.push((
                         output_items.len(),
@@ -3202,6 +3210,14 @@ impl Engine {
             let rel = p.rel(&abs);
             let mut idx = 0usize;
             let content_digest = hash_text(&text);
+            // Line starts shared by every occurrence position in this file,
+            // built lazily on the first match (was: byte_to_position rescanned
+            // the text prefix twice per occurrence).
+            let mut starts: Option<Vec<usize>> = None;
+            let mut byte_pos = |b: usize| {
+                let s = starts.get_or_insert_with(|| edits::line_starts(&text));
+                byte_to_position_with_starts(&text, s, b)
+            };
             if let Some(re) = &regex {
                 for caps in re.captures_iter(&text) {
                     let Some(m) = caps.get(0) else { continue };
@@ -3210,8 +3226,8 @@ impl Engine {
                         "{rel}:{idx}@{:x}",
                         occurrence_digest(content_digest, m.start(), m.end())
                     );
-                    let (sl, sc) = byte_to_position(&text, m.start());
-                    let (el, ec) = byte_to_position(&text, m.end());
+                    let (sl, sc) = byte_pos(m.start());
+                    let (el, ec) = byte_pos(m.end());
                     occurrences.push(Occurrence {
                         id,
                         rel: rel.clone(),
@@ -3233,8 +3249,8 @@ impl Engine {
                         "{rel}:{idx}@{:x}",
                         occurrence_digest(content_digest, start, end)
                     );
-                    let (sl, sc) = byte_to_position(&text, start);
-                    let (el, ec) = byte_to_position(&text, end);
+                    let (sl, sc) = byte_pos(start);
+                    let (el, ec) = byte_pos(end);
                     occurrences.push(Occurrence {
                         id,
                         rel: rel.clone(),

@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use crate::edits::range_to_bytes;
+use crate::edits::{range_to_bytes, range_to_bytes_with_starts};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LspRange {
@@ -560,12 +560,51 @@ pub fn symbol_body<'a>(node: &SymbolNode, text: &'a str) -> &'a str {
     text.get(s..e).unwrap_or("")
 }
 
+/// Same as [`symbol_body`] but with precomputed line starts, so a caller
+/// emitting many bodies from one text pays the line scan once per file
+/// instead of once per symbol.
+pub fn symbol_body_with_starts<'a>(node: &SymbolNode, text: &'a str, starts: &[usize]) -> &'a str {
+    let (s, e) = range_to_bytes_with_starts(text, starts, &node.range);
+    text.get(s..e).unwrap_or("")
+}
+
 pub fn found_to_dict(
     found: &FoundSymbol,
     relative_path: &str,
     text: &str,
     depth: i32,
     include_body: bool,
+) -> Value {
+    found_to_dict_inner(found, relative_path, text, depth, include_body, None)
+}
+
+/// Same as [`found_to_dict`] but reuses precomputed line starts for the
+/// body slice (see [`symbol_body_with_starts`]).
+pub fn found_to_dict_with_starts(
+    found: &FoundSymbol,
+    relative_path: &str,
+    text: &str,
+    starts: &[usize],
+    depth: i32,
+    include_body: bool,
+) -> Value {
+    found_to_dict_inner(
+        found,
+        relative_path,
+        text,
+        depth,
+        include_body,
+        Some(starts),
+    )
+}
+
+fn found_to_dict_inner(
+    found: &FoundSymbol,
+    relative_path: &str,
+    text: &str,
+    depth: i32,
+    include_body: bool,
+    starts: Option<&[usize]>,
 ) -> Value {
     let node = found.node;
     let mut m = Map::new();
@@ -580,7 +619,11 @@ pub fn found_to_dict(
         }),
     );
     if include_body {
-        m.insert("body".to_string(), json!(symbol_body(node, text)));
+        let body = match starts {
+            Some(s) => symbol_body_with_starts(node, text, s),
+            None => symbol_body(node, text),
+        };
+        m.insert("body".to_string(), json!(body));
     } else if depth > 0 {
         let kids: Vec<Value> = node
             .children
@@ -777,6 +820,66 @@ mod tests {
         assert!(pos("name_path") < pos("body_location"));
         assert!(pos("body_location") < pos("content_around_reference"));
         assert!(pos("content_around_reference") < pos("reference_line"));
+    }
+
+    #[test]
+    fn found_to_dict_with_starts_matches_found_to_dict() {
+        fn node(range: LspRange) -> SymbolNode {
+            SymbolNode {
+                name: "X".to_string(),
+                kind: 6,
+                range,
+                selection: LspRange::default(),
+                children: vec![],
+                detail: None,
+            }
+        }
+        fn rng(sl: u32, sc: u32, el: u32, ec: u32) -> LspRange {
+            LspRange {
+                start_line: sl,
+                start_char: sc,
+                end_line: el,
+                end_char: ec,
+            }
+        }
+        let texts = [
+            "",
+            "tek satir",
+            "a\nbb\nccc",
+            "sat\u{0131}r \u{1F600} emoji\nsecond \u{00E9} line\nthird\n",
+            "crlf\r\nline2\r\nline3",
+        ];
+        let ranges = [
+            rng(0, 0, 0, 0),
+            rng(0, 0, 1, 2),
+            rng(1, 1, 2, 3),
+            rng(2, 0, 2, 99),
+            rng(0, 2, 0, 5),
+            rng(9, 0, 12, 4),
+            rng(3, 0, 1, 0),
+            rng(1, 0, 99, 0),
+        ];
+        for text in texts {
+            let starts = crate::edits::line_starts(text);
+            for range in ranges {
+                let node = node(range);
+                let found = FoundSymbol {
+                    node: &node,
+                    name_path: "X".to_string(),
+                    components: vec![],
+                };
+                assert_eq!(
+                    found_to_dict_with_starts(&found, "a.ts", text, &starts, 0, true),
+                    found_to_dict(&found, "a.ts", text, 0, true),
+                    "text={text:?} range={range:?}"
+                );
+                assert_eq!(
+                    symbol_body_with_starts(&node, text, &starts),
+                    symbol_body(&node, text),
+                    "body text={text:?} range={range:?}"
+                );
+            }
+        }
     }
 
     #[test]
