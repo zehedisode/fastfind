@@ -1529,16 +1529,30 @@ async fn lsp_reference_locations(
 async fn native_reference_locations(
     state: &Arc<ProjectState>,
     identifier: &str,
+    target_abs: &Path,
 ) -> Result<Vec<(PathBuf, LspRange)>> {
     ensure_supported_language_servers(&state.project)?;
     let fams = active_families(&state.project);
     let exts = extensions_for_families(&fams);
+    let target_key = lsp::language_id_for_path(target_abs).map(lsp::server_key_for_language);
     let mut guard = state.refs_index.lock().await;
     let index = guard.get_or_insert_with(refs::RefIndex::new);
     index
         .refresh(&state.project.root, state.project.ignored(), &exts)
         .await?;
-    Ok(index.locations(identifier))
+    // Yerel indeks belirteç adına göre tüm dilleri tarar; eş adlı başka
+    // dildeki tanımlar (ör. Python money) referans sayılmasın.
+    let locations = index.locations(identifier);
+    let Some(target_key) = target_key else {
+        // Hedef uzantısı desteklenmiyorsa dil ailesi bilinmez; filtre uygulama.
+        return Ok(locations);
+    };
+    Ok(locations
+        .into_iter()
+        .filter(|(path, _)| {
+            lsp::language_id_for_path(path).map(lsp::server_key_for_language) == Some(target_key)
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2687,7 +2701,7 @@ impl Engine {
         };
         let (locations, symbol_source) = match backend {
             refs::RefsBackend::Native => (
-                native_reference_locations(&st, &target.name).await?,
+                native_reference_locations(&st, &target.name, &abs).await?,
                 RefSymbolSource::Native,
             ),
             refs::RefsBackend::Lsp => (
@@ -2699,13 +2713,13 @@ impl Engine {
                     match lsp_reference_locations(&st, &abs, relative_path, &target).await {
                         Ok(locs) => (locs, RefSymbolSource::Lsp),
                         Err(_) => (
-                            native_reference_locations(&st, &target.name).await?,
+                            native_reference_locations(&st, &target.name, &abs).await?,
                             RefSymbolSource::Native,
                         ),
                     }
                 } else {
                     (
-                        native_reference_locations(&st, &target.name).await?,
+                        native_reference_locations(&st, &target.name, &abs).await?,
                         RefSymbolSource::Native,
                     )
                 }
@@ -4688,7 +4702,7 @@ fn overview_depth0_buckets<'a>(
 ) -> Vec<(&'static str, Vec<&'a str>)> {
     let mut groups: Vec<(&'static str, Vec<&'a str>)> = Vec::new();
     let mut index: HashMap<&'static str, usize> = HashMap::new();
-    for n in roots.iter().filter(|n| !symbols::is_low_level(n.kind)) {
+    for n in roots.iter().filter(|n| symbols::is_overview_root(n.kind)) {
         let kind = symbols::symbol_kind_name(n.kind);
         let i = match index.get(kind) {
             Some(&i) => i,
@@ -4995,6 +5009,74 @@ mod tests {
         // Ters tanılama aralığı normalize edilir.
         assert!(diagnostic_intersects_range(6, 5, 5, 5));
         assert!(diagnostic_intersects_range(0, 1, 0, -1));
+    }
+
+    #[tokio::test]
+    async fn native_references_are_limited_to_target_language_family() {
+        let root = test_temp_dir("native-ref-lang");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("test")).unwrap();
+        fs::create_dir_all(root.join("server")).unwrap();
+        fs::write(
+            root.join("src/format.ts"),
+            "export function money(v: number): number {\n  return v;\n}\nexport const alias = money(1);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("test/format.test.cjs"),
+            "const { money } = require(\"../src/format.ts\");\nmoney(2);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("server/pdf.py"),
+            "def money(v):\n    return v\nmoney(3)\n",
+        )
+        .unwrap();
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        let target = root.join("src/format.ts");
+        let locs = native_reference_locations(&st, "money", &target)
+            .await
+            .unwrap();
+        assert!(locs.iter().any(|(p, _)| p.ends_with("format.ts")));
+        assert!(locs.iter().any(|(p, _)| p.ends_with("format.test.cjs")));
+        assert!(
+            locs.iter()
+                .all(|(p, _)| p.extension().and_then(|e| e.to_str()) != Some("py")),
+            "Python eş adlı fonksiyon referans sayılmamalı: {locs:?}"
+        );
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_references_keep_unsupported_extension_target() {
+        let root = test_temp_dir("native-ref-unsupported-target");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("server")).unwrap();
+        fs::write(
+            root.join("src/format.ts"),
+            "export function money(v: number): number {\n  return v;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("server/pdf.py"),
+            "def money(v):\n    return v\nmoney(3)\n",
+        )
+        .unwrap();
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        let target = root.join("docs/notes.md");
+        let locs = native_reference_locations(&st, "money", &target)
+            .await
+            .unwrap();
+        assert!(
+            locs.iter().any(|(p, _)| p.ends_with("format.ts")),
+            "desteklenmeyen hedefte referanslar boşalmamalı: {locs:?}"
+        );
+        assert!(locs.iter().any(|(p, _)| p.ends_with("pdf.py")), "{locs:?}");
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
@@ -6716,7 +6798,7 @@ mod tests {
             node("run3", 6),
         ];
         let mut counts: Map<String, Value> = Map::new();
-        for n in roots.iter().filter(|n| !symbols::is_low_level(n.kind)) {
+        for n in roots.iter().filter(|n| symbols::is_overview_root(n.kind)) {
             let k = symbols::symbol_kind_name(n.kind).to_string();
             let cur = counts.get(&k).and_then(|v| v.as_u64()).unwrap_or(0);
             counts.insert(k, json!(cur + 1));

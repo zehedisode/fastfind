@@ -857,6 +857,13 @@ fn found_to_dict_inner(
     Value::Object(m)
 }
 
+/// Üst düzey overview kökü görünür mü? Kökte type alias/değişken/sabit
+/// (LSP'de Variable=13, Constant=14) dahil edilir; çocuklarda is_low_level
+/// filtresi değişmeden kalır.
+pub fn is_overview_root(kind: u32) -> bool {
+    !is_low_level(kind) || matches!(kind, 13 | 14)
+}
+
 fn overview_dict(node: &SymbolNode, depth: i32) -> Value {
     let mut m = Map::new();
     m.insert("name".to_string(), json!(node.name));
@@ -879,9 +886,12 @@ fn overview_dict(node: &SymbolNode, depth: i32) -> Value {
 }
 
 pub fn overview_json(roots: &[SymbolNode], depth: i32) -> String {
+    // Yalnız kökte üst düzey type alias/değişken/sabit tanımları (ör. TS
+    // type alias'ları LSP'de Variable, const'lar Constant gelir) görünür;
+    // çocuklarda is_low_level filtresi değişmeden kalır.
     let items: Vec<Value> = roots
         .iter()
-        .filter(|n| !is_low_level(n.kind))
+        .filter(|n| is_overview_root(n.kind))
         .map(|n| overview_dict(n, depth))
         .collect();
     let grouped = group_by(items, &["kind"], &["kind"], true);
@@ -1017,8 +1027,43 @@ mod tests {
         let out = overview_json(&roots, 1);
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["Class"][0]["Foo"]["Method"][0], "bar");
-        // low level top-level symbol is omitted
-        assert!(v.get("Variable").is_none());
+        // top-level Variable/Constant declarations are included
+        assert_eq!(v["Variable"][0], "top");
+    }
+
+    #[test]
+    fn overview_includes_variables_constants_and_type_aliases() {
+        let raw = json!([
+            {"name": "Currency", "kind": 13, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 20}}},
+            {"name": "EMPTY_FILTERS", "kind": 14, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 20}}},
+            {"name": "field", "kind": 8, "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 10}}},
+            {"name": "Account", "kind": 11, "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 10}}}
+        ]);
+        let roots = parse_document_symbols(&raw);
+        let out = overview_json(&roots, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["Variable"][0], "Currency");
+        assert_eq!(v["Constant"][0], "EMPTY_FILTERS");
+        assert_eq!(v["Interface"][0], "Account");
+        assert!(v.get("Field").is_none());
+    }
+
+    #[test]
+    fn overview_omits_nested_variables_constants() {
+        let raw = json!([{
+            "name": "NS",
+            "kind": 3,
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 1}},
+            "children": [
+                {"name": "inner", "kind": 14, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 20}}},
+                {"name": "alias", "kind": 13, "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 20}}}
+            ]
+        }]);
+        let roots = parse_document_symbols(&raw);
+        let out = overview_json(&roots, 2);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["Namespace"][0], "NS");
+        assert!(!out.contains("inner") && !out.contains("alias"), "{out}");
     }
 
     #[test]
