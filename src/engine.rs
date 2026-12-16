@@ -112,6 +112,13 @@ fn build_symbol_counts(cache: &HashMap<PathBuf, CacheEntry>) -> HashMap<(String,
     counts
 }
 
+/// Tüm-proje dosya listesi önbelleği: uzanti imzasi + dosyalar + dizin damgalari.
+struct SymbolFilesCache {
+    extensions: Vec<String>,
+    files: Vec<PathBuf>,
+    dir_stamps: Vec<(PathBuf, (u128, u64))>,
+}
+
 pub struct ProjectState {
     pub project: Project,
     lsp: Arc<LspManager>,
@@ -120,6 +127,7 @@ pub struct ProjectState {
     line_cache: Mutex<HashMap<PathBuf, LineCacheEntry>>,
     in_flight: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     refs_index: Mutex<Option<refs::RefIndex>>,
+    symbol_files_cache: std::sync::Mutex<Option<SymbolFilesCache>>,
     lsp_synced: Mutex<Option<LspSyncState>>,
     dirty: AtomicBool,
 }
@@ -429,6 +437,7 @@ impl ProjectState {
             line_cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             refs_index: Mutex::new(None),
+            symbol_files_cache: std::sync::Mutex::new(None),
             lsp_synced: Mutex::new(None),
             dirty: AtomicBool::new(false),
         }
@@ -603,6 +612,9 @@ impl ProjectState {
             *index = refs::RefIndex::new();
         }
         *self.lsp_synced.lock().await = None;
+        if let Ok(mut c) = self.symbol_files_cache.lock() {
+            *c = None;
+        }
         self.line_cache.lock().await.clear();
     }
 }
@@ -1007,13 +1019,42 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
         };
         return fsutil::walk_files(&state.project.root, Some(relative_path), &opts);
     }
-    let opts = WalkOpts {
-        ignored_paths: state.project.ignored(),
-        extensions: Some(&exts),
-        include_glob: None,
-        exclude_glob: None,
+    // Sicak yol: onceki yuruyusun dizin damgalari hala tutuyorsa dosya
+    // listesi onbelekten doner (refs RefIndex ile ayni dogrulama: dizin
+    // mtime'i dosya ekleme/silme/yeniden adlandirmada degisir, icerik
+    // degisimi listeyi etkilemez). Tutmazsa tek yuruyus listeyi ve
+    // damgalari tazeler. walk_files_and_dirs'in dosya ciktisi
+    // walk_files ile ayni olmali (testle sabitli).
+    let snapshot = {
+        let cache = state
+            .symbol_files_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.as_ref().and_then(|c| {
+            if c.extensions == exts {
+                Some((c.files.clone(), c.dir_stamps.clone()))
+            } else {
+                None
+            }
+        })
     };
-    fsutil::walk_files(&state.project.root, None, &opts)
+    if let Some((files, dir_stamps)) = snapshot
+        && dir_stamps
+            .iter()
+            .all(|(dp, stamp)| refs::dir_stamp(dp).as_ref() == Some(stamp))
+    {
+        return Ok(files);
+    }
+    let (files, dirs) =
+        refs::walk_files_and_dirs(&state.project.root, state.project.ignored(), &exts)?;
+    if let Ok(mut cache) = state.symbol_files_cache.lock() {
+        *cache = Some(SymbolFilesCache {
+            extensions: exts.clone(),
+            files: files.clone(),
+            dir_stamps: dirs.into_iter().collect(),
+        });
+    }
+    Ok(files)
 }
 
 async fn load_symbol_files(
@@ -5494,5 +5535,56 @@ mod tests {
         assert_matches(&mut cache, &pb, &bad);
         assert!(cache[&pb].is_none());
         assert_eq!(cache.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn symbol_files_cache_matches_walk_and_detects_changes() {
+        // Sicak yol (damga tutar) + her degisiklikte taze yuruyus,
+        // ikisi de dogrudan walk_files ciktisiyla birebir olmali.
+        let root = test_temp_dir("symfiles-cache");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+        };
+        write("a.ts", "export const a = 1;\n");
+        write("sub/b.ts", "export const b = 1;\n");
+        write("sub/c.txt", "text\n");
+        fs::create_dir_all(root.join("empty")).unwrap();
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        let fresh = |st: &Arc<ProjectState>| {
+            let exts = extensions_for_families(&active_families(&st.project));
+            let opts = WalkOpts {
+                ignored_paths: st.project.ignored(),
+                extensions: Some(&exts),
+                include_glob: None,
+                exclude_glob: None,
+            };
+            fsutil::walk_files(&st.project.root, None, &opts).unwrap()
+        };
+        let first = collect_symbol_files(&st, "").unwrap();
+        assert_eq!(first, fresh(&st));
+        {
+            let cache = st.symbol_files_cache.lock().unwrap();
+            let c = cache.as_ref().expect("onbellek dolu olmali");
+            assert_eq!(c.files, first);
+            assert!(c.dir_stamps.iter().any(|(dp, _)| dp == &root));
+            assert!(c.dir_stamps.iter().any(|(dp, _)| dp.ends_with("empty")));
+        }
+        // Degisiklik yokken sicak yol ayni listeyi doner.
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), first);
+        // Mevcut dizine ekleme, bos dizine ekleme, yeni alt dizin ve
+        // silme: dizin damgasi degistigi icin her biri yeniden yurur.
+        write("sub/d.ts", "export const d = 1;\n");
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        write("empty/e.ts", "export const e = 1;\n");
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        write("newdir/f.ts", "export const f = 1;\n");
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        fs::remove_file(root.join("a.ts")).unwrap();
+        assert_eq!(collect_symbol_files(&st, "").unwrap(), fresh(&st));
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
     }
 }
