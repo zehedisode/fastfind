@@ -1202,6 +1202,19 @@ enum RefSymbolSource {
     Native,
 }
 
+/// One accepted reference, kept as plain fields until rendering. The old
+/// path built a serde_json::Value per reference, cloned the whole list
+/// for grouping, and counted per-file totals with a linear scan per item.
+struct RefItem {
+    name_path: String,
+    kind: &'static str,
+    relative_path: String,
+    body_start: u32,
+    body_end: u32,
+    content: String,
+    reference_line: u32,
+}
+
 async fn format_reference_locations(
     st: &Arc<ProjectState>,
     target_abs: &Path,
@@ -1217,9 +1230,8 @@ async fn format_reference_locations(
     let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let mut lines_cache: HashMap<PathBuf, Arc<Vec<String>>> = HashMap::new();
     let mut symbol_cache: HashMap<PathBuf, Arc<Vec<SymbolNode>>> = HashMap::new();
-    let mut items: Vec<Value> = Vec::new();
+    let mut items: Vec<RefItem> = Vec::new();
     let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
-    let mut per_file_counts: Vec<(String, usize)> = Vec::new();
 
     for (loc_path, loc_range) in locations {
         let canon = if symbol_source == RefSymbolSource::Native && loc_path.starts_with(&p.root) {
@@ -1318,54 +1330,17 @@ async fn format_reference_locations(
             continue;
         }
         let content = format_reference_context(&lines, loc_range.start_line as usize);
-        let dict = json!({
-            "name_path": owner_name_path,
-            "kind": symbols::symbol_kind_name(owner_kind),
-            "relative_path": rel,
-            "body_location": {"start_line": owner_range.start_line, "end_line": owner_range.end_line},
-            "content_around_reference": content,
-            "reference_line": loc_range.start_line
+        items.push(RefItem {
+            name_path: owner_name_path,
+            kind: symbols::symbol_kind_name(owner_kind),
+            relative_path: rel,
+            body_start: owner_range.start_line,
+            body_end: owner_range.end_line,
+            content,
+            reference_line: loc_range.start_line,
         });
-        items.push(dict);
-        if let Some(entry) = per_file_counts.iter_mut().find(|(f, _)| f == &rel) {
-            entry.1 += 1;
-        } else {
-            per_file_counts.push((rel.clone(), 1));
-        }
     }
-    let grouped =
-        symbols::group_symbol_dicts(items.clone(), &["relative_path", "kind"], &["kind"], true);
-    let full = grouped.to_string();
-    let limit = max_chars(max_answer_chars);
-    if full.chars().count() <= limit {
-        return Ok(full);
-    }
-    let summaries: Vec<Value> = items
-        .iter()
-        .map(|it| {
-            json!({
-                "name_path": it.get("name_path"),
-                "kind": it.get("kind"),
-                "relative_path": it.get("relative_path"),
-                "reference_line": it.get("reference_line")
-            })
-        })
-        .collect();
-    let grouped_summary =
-        symbols::group_symbol_dicts(summaries, &["relative_path", "kind"], &["kind"], true);
-    let candidate = format!("References without surrounding lines:\n{}", grouped_summary);
-    if candidate.chars().count() <= limit {
-        return Ok(candidate);
-    }
-    let mut counts = Map::new();
-    for (f, c) in &per_file_counts {
-        counts.insert(f.clone(), json!(c));
-    }
-    let candidate = format!("Reference counts per file:\n{}", Value::Object(counts));
-    if candidate.chars().count() <= limit {
-        return Ok(candidate);
-    }
-    Ok(format!("Found {} references.", items.len()))
+    Ok(format_reference_items(&items, max_chars(max_answer_chars)))
 }
 
 fn target_from_found(f: &FoundSymbol) -> SymbolTarget {
@@ -3716,6 +3691,222 @@ fn format_search_hits(hits: &[fsutil::SearchHit], limit: usize) -> String {
     format!("Found {} matches in {} files.", hits.len(), groups.len())
 }
 
+struct RefKindGroup {
+    kind: &'static str,
+    items: Vec<usize>,
+}
+
+struct RefGroup {
+    path: String,
+    kinds: Vec<RefKindGroup>,
+    kind_index: HashMap<&'static str, usize>,
+    count: usize,
+}
+
+/// Accumulates one fallback tier while tracking its exact char count
+/// (JSON escapes expanded) so rendering stops as soon as the tier
+/// exceeds the limit instead of building it fully and rescanning it.
+struct TierWriter {
+    out: String,
+    chars: usize,
+    limit: usize,
+    over: bool,
+}
+
+impl TierWriter {
+    fn new(prefix: &str, limit: usize) -> Self {
+        Self {
+            out: String::from(prefix),
+            chars: prefix.len(),
+            limit,
+            over: prefix.len() > limit,
+        }
+    }
+
+    fn lit(&mut self, s: &str) -> bool {
+        if self.over {
+            return false;
+        }
+        self.chars += s.len();
+        if self.chars > self.limit {
+            self.over = true;
+            return false;
+        }
+        self.out.push_str(s);
+        true
+    }
+
+    fn json_str(&mut self, s: &str) -> bool {
+        if self.over {
+            return false;
+        }
+        self.chars += json_string_chars(s);
+        if self.chars > self.limit {
+            self.over = true;
+            return false;
+        }
+        push_json_string(&mut self.out, s);
+        true
+    }
+
+    fn num(&mut self, n: u64) -> bool {
+        if self.over {
+            return false;
+        }
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        let mut v = n;
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let digits = &buf[i..];
+        self.chars += digits.len();
+        if self.chars > self.limit {
+            self.over = true;
+            return false;
+        }
+        self.out.push_str(std::str::from_utf8(digits).unwrap());
+        true
+    }
+
+    fn finish(self) -> Option<String> {
+        if self.over { None } else { Some(self.out) }
+    }
+}
+
+fn render_ref_tier(
+    groups: &[RefGroup],
+    items: &[RefItem],
+    with_content: bool,
+    prefix: &str,
+    limit: usize,
+) -> Option<String> {
+    macro_rules! wtry {
+        ($e:expr) => {
+            if !$e {
+                return None;
+            }
+        };
+    }
+    let mut w = TierWriter::new(prefix, limit);
+    wtry!(w.lit("{"));
+    for (fi, g) in groups.iter().enumerate() {
+        if fi > 0 {
+            wtry!(w.lit(","));
+        }
+        wtry!(w.json_str(&g.path));
+        wtry!(w.lit(":{"));
+        for (ki, kg) in g.kinds.iter().enumerate() {
+            if ki > 0 {
+                wtry!(w.lit(","));
+            }
+            wtry!(w.json_str(kg.kind));
+            wtry!(w.lit(":["));
+            for (ii, &idx) in kg.items.iter().enumerate() {
+                let it = &items[idx];
+                if ii > 0 {
+                    wtry!(w.lit(","));
+                }
+                wtry!(w.lit("{\"name_path\":"));
+                wtry!(w.json_str(&it.name_path));
+                if with_content {
+                    wtry!(w.lit(",\"body_location\":{\"start_line\":"));
+                    wtry!(w.num(it.body_start as u64));
+                    wtry!(w.lit(",\"end_line\":"));
+                    wtry!(w.num(it.body_end as u64));
+                    wtry!(w.lit("},\"content_around_reference\":"));
+                    wtry!(w.json_str(&it.content));
+                }
+                wtry!(w.lit(",\"reference_line\":"));
+                wtry!(w.num(it.reference_line as u64));
+                wtry!(w.lit("}"));
+            }
+            wtry!(w.lit("]"));
+        }
+        wtry!(w.lit("}"));
+    }
+    wtry!(w.lit("}"));
+    w.finish()
+}
+
+fn render_ref_counts(groups: &[RefGroup], prefix: &str, limit: usize) -> Option<String> {
+    macro_rules! wtry {
+        ($e:expr) => {
+            if !$e {
+                return None;
+            }
+        };
+    }
+    let mut w = TierWriter::new(prefix, limit);
+    wtry!(w.lit("{"));
+    for (fi, g) in groups.iter().enumerate() {
+        if fi > 0 {
+            wtry!(w.lit(","));
+        }
+        wtry!(w.json_str(&g.path));
+        wtry!(w.lit(":"));
+        wtry!(w.num(g.count as u64));
+    }
+    wtry!(w.lit("}"));
+    w.finish()
+}
+
+/// Render reference items grouped by file then kind (first-seen order
+/// at both levels), exactly as the old serde_json::Value pipeline did,
+/// but in linear time with hash indexes, a single streamed String, and
+/// char counts tracked during rendering so an over-limit tier is
+/// abandoned early and only the next tier is rendered.
+fn format_reference_items(items: &[RefItem], limit: usize) -> String {
+    let mut groups: Vec<RefGroup> = Vec::new();
+    let mut file_index: HashMap<&str, usize> = HashMap::new();
+    for (i, it) in items.iter().enumerate() {
+        let fi = match file_index.get(it.relative_path.as_str()) {
+            Some(&x) => x,
+            None => {
+                let x = groups.len();
+                file_index.insert(it.relative_path.as_str(), x);
+                groups.push(RefGroup {
+                    path: it.relative_path.clone(),
+                    kinds: Vec::new(),
+                    kind_index: HashMap::new(),
+                    count: 0,
+                });
+                x
+            }
+        };
+        groups[fi].count += 1;
+        let ki = match groups[fi].kind_index.get(&it.kind) {
+            Some(&x) => x,
+            None => {
+                let x = groups[fi].kinds.len();
+                groups[fi].kind_index.insert(it.kind, x);
+                groups[fi].kinds.push(RefKindGroup {
+                    kind: it.kind,
+                    items: Vec::new(),
+                });
+                x
+            }
+        };
+        groups[fi].kinds[ki].items.push(i);
+    }
+    if let Some(s) = render_ref_tier(&groups, items, true, "", limit) {
+        return s;
+    }
+    let prefix = "References without surrounding lines:\n";
+    if let Some(s) = render_ref_tier(&groups, items, false, prefix, limit) {
+        return s;
+    }
+    let prefix = "Reference counts per file:\n";
+    if let Some(s) = render_ref_counts(&groups, prefix, limit) {
+        return s;
+    }
+    format!("Found {} references.", items.len())
+}
 fn count_leading_newlines(text: &str) -> usize {
     let mut count = 0usize;
     for ch in text.chars() {
@@ -4438,5 +4629,91 @@ mod tests {
         let counts = "Match counts per file:\n{\"a.ts\":3,\"b.ts\":3}".to_string();
         assert_eq!(format_search_hits(&hits, counts.chars().count()), counts);
         assert_eq!(format_search_hits(&hits, 10), "Found 6 matches in 2 files.");
+    }
+
+    fn ref_item(
+        name_path: &str,
+        kind: &'static str,
+        rel: &str,
+        start: u32,
+        end: u32,
+        content: &str,
+        line: u32,
+    ) -> RefItem {
+        RefItem {
+            name_path: name_path.to_string(),
+            kind,
+            relative_path: rel.to_string(),
+            body_start: start,
+            body_end: end,
+            content: content.to_string(),
+            reference_line: line,
+        }
+    }
+
+    fn oracle_refs(items: &[RefItem], with_content: bool) -> String {
+        let dicts: Vec<Value> = items
+            .iter()
+            .map(|it| {
+                if with_content {
+                    json!({
+                        "name_path": it.name_path,
+                        "kind": it.kind,
+                        "relative_path": it.relative_path,
+                        "body_location": {"start_line": it.body_start, "end_line": it.body_end},
+                        "content_around_reference": it.content,
+                        "reference_line": it.reference_line,
+                    })
+                } else {
+                    json!({
+                        "name_path": it.name_path,
+                        "kind": it.kind,
+                        "relative_path": it.relative_path,
+                        "reference_line": it.reference_line,
+                    })
+                }
+            })
+            .collect();
+        symbols::group_symbol_dicts(dicts, &["relative_path", "kind"], &["kind"], true).to_string()
+    }
+
+    #[test]
+    fn format_reference_items_matches_grouped_serde() {
+        // Interleaved files/kinds keep first-seen order at both levels;
+        // escaping matches serde_json exactly.
+        let items = vec![
+            ref_item("A/run", "method", "b.ts", 1, 9, "say \"hi\" \\ é→\nnext", 3),
+            ref_item("B", "function", "a.ts", 0, 4, "needle\té", 2),
+            ref_item("A/other", "function", "b.ts", 20, 25, "again", 22),
+            ref_item("A/run", "method", "b.ts", 1, 9, "second ref", 5),
+            ref_item("C", "method", "a.ts", 7, 8, "late", 7),
+        ];
+        let expected = oracle_refs(&items, true);
+        assert_eq!(format_reference_items(&items, 1_000_000), expected);
+        // Exact char-count boundary (multibyte text: bytes exceed chars).
+        let limit = expected.chars().count();
+        assert_eq!(format_reference_items(&items, limit), expected);
+        // Summary tier at its exact boundary.
+        let summary = oracle_refs(&items, false);
+        let cand = format!("References without surrounding lines:\n{summary}");
+        assert_eq!(format_reference_items(&items, cand.chars().count()), cand);
+        // Counts tier, then the final fallback.
+        let counts = "Reference counts per file:\n{\"b.ts\":3,\"a.ts\":2}";
+        assert_eq!(
+            format_reference_items(&items, counts.chars().count()),
+            counts
+        );
+        assert_eq!(format_reference_items(&items, 10), "Found 5 references.");
+    }
+
+    #[test]
+    fn format_reference_items_fallbacks() {
+        assert_eq!(format_reference_items(&[], 100), "{}");
+        assert_eq!(format_reference_items(&[], 1), "Found 0 references.");
+        let items = vec![ref_item("A", "function", "a.ts", 0, 1, "x", 0)];
+        assert_eq!(
+            format_reference_items(&items, 1_000_000),
+            "{\"a.ts\":{\"function\":[{\"name_path\":\"A\",\"body_location\":{\"start_line\":0,\"end_line\":1},\"content_around_reference\":\"x\",\"reference_line\":0}]}}"
+        );
     }
 }
