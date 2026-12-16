@@ -2919,6 +2919,7 @@ impl Engine {
         let client = st.lsp.client_for_path(&abs).await?;
         let diags = client.diagnostics(&abs, lang, &text).await?;
         let nodes = st.document_symbols_file(&abs).await.unwrap_or_default();
+        let owner_index = symbols::ContainingIndex::new(nodes.clone());
         let rel = p.rel(&abs);
         let mut root_map: Map<String, Value> = Map::new();
         for d in diags {
@@ -2942,7 +2943,10 @@ impl Engine {
             if !diagnostic_intersects_range(start_l, end_l, start_line, end_line) {
                 continue;
             }
-            let owner = diagnostic_owner(&nodes, start_l.max(0) as u32, start_c);
+            let owner = match &owner_index {
+                Some(index) => index.find_preferring_container(start_l.max(0) as u32, start_c),
+                None => diagnostic_owner(&nodes, start_l.max(0) as u32, start_c),
+            };
             let name_path = owner
                 .map(|f| f.name_path)
                 .unwrap_or_else(|| "<file>".to_string());

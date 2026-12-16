@@ -548,6 +548,77 @@ impl ContainingIndex {
         walk(&self.roots, &mut prefix, line, character, &mut best);
         finish_best(best)
     }
+
+    /// Smallest-span containing container symbol, falling back to the
+    /// deepest containing symbol of any kind. Ties go to the earlier
+    /// symbol in preorder. Under the validated-index invariants the
+    /// pruned walk visits the same candidates in the same preorder as
+    /// a full scan that tracks both winners (container-only, then any
+    /// kind), so the result matches that scan exactly; name paths and
+    /// overload indices come from the same finish_best.
+    pub fn find_preferring_container(&self, line: u32, character: u32) -> Option<FoundSymbol<'_>> {
+        fn walk<'a>(
+            nodes: &'a [SymbolNode],
+            prefix: &mut Vec<(&'a [SymbolNode], usize)>,
+            line: u32,
+            character: u32,
+            best_any: &mut Option<Best<'a>>,
+            best_container: &mut Option<Best<'a>>,
+        ) {
+            for (idx, node) in nodes.iter().enumerate() {
+                let r = node.range;
+                if pos_gt(r.start_line, r.start_char, line, character) {
+                    break;
+                }
+                prefix.push((nodes, idx));
+                let before_end = !pos_gt(line, character, r.end_line, r.end_char);
+                if before_end {
+                    let span = (r.end_line.saturating_sub(r.start_line) as u64) * 1_000_000
+                        + r.end_char.saturating_sub(r.start_char) as u64;
+                    if best_any.as_ref().is_none_or(|b| span < b.span) {
+                        *best_any = Some(Best {
+                            span,
+                            node,
+                            path: prefix.clone(),
+                        });
+                    }
+                    if is_container(node.kind)
+                        && best_container.as_ref().is_none_or(|b| span < b.span)
+                    {
+                        *best_container = Some(Best {
+                            span,
+                            node,
+                            path: prefix.clone(),
+                        });
+                    }
+                    if !node.children.is_empty() {
+                        walk(
+                            &node.children,
+                            prefix,
+                            line,
+                            character,
+                            best_any,
+                            best_container,
+                        );
+                    }
+                }
+                prefix.pop();
+            }
+        }
+
+        let mut best_any: Option<Best> = None;
+        let mut best_container: Option<Best> = None;
+        let mut prefix = Vec::new();
+        walk(
+            &self.roots,
+            &mut prefix,
+            line,
+            character,
+            &mut best_any,
+            &mut best_container,
+        );
+        finish_best(best_container.or(best_any))
+    }
 }
 
 pub fn group_symbol_dicts(
@@ -982,6 +1053,136 @@ mod tests {
         let f = deepest_containing(&roots, 0, 7).unwrap();
         assert_eq!(f.name_path, "Foo");
         assert!(deepest_containing(&roots, 50, 0).is_none());
+    }
+
+    #[test]
+    fn containing_index_preferring_container_matches_scan() {
+        fn node(
+            name: &str,
+            kind: u32,
+            sl: u32,
+            sc: u32,
+            el: u32,
+            ec: u32,
+            children: Vec<SymbolNode>,
+        ) -> SymbolNode {
+            SymbolNode {
+                name: name.to_string(),
+                kind,
+                range: LspRange {
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: el,
+                    end_char: ec,
+                },
+                selection: LspRange {
+                    start_line: sl,
+                    start_char: sc,
+                    end_line: sl,
+                    end_char: sc + 1,
+                },
+                children,
+                detail: None,
+            }
+        }
+        // Oracle: the pre-index scan (smallest containing container via
+        // all_symbols, else deepest containing of any kind).
+        fn scan_owner<'a>(
+            nodes: &'a [SymbolNode],
+            line: u32,
+            character: u32,
+        ) -> Option<FoundSymbol<'a>> {
+            let mut best: Option<(u64, FoundSymbol<'a>)> = None;
+            for f in all_symbols(nodes) {
+                if !is_container(f.node.kind) {
+                    continue;
+                }
+                let r = f.node.range;
+                let after_start = (r.start_line, r.start_char) <= (line, character);
+                let before_end = (line, character) <= (r.end_line, r.end_char);
+                if !(after_start && before_end) {
+                    continue;
+                }
+                let span = r.end_line.saturating_sub(r.start_line) as u64 * 1_000_000
+                    + r.end_char.saturating_sub(r.start_char) as u64;
+                match &best {
+                    Some((best_span, _)) if *best_span <= span => {}
+                    _ => best = Some((span, f)),
+                }
+            }
+            best.map(|(_, f)| f)
+                .or_else(|| deepest_containing(nodes, line, character))
+        }
+        let roots = std::sync::Arc::new(vec![
+            node(
+                "Foo",
+                5,
+                0,
+                0,
+                20,
+                1,
+                vec![
+                    node(
+                        "bar",
+                        6,
+                        1,
+                        2,
+                        5,
+                        1,
+                        vec![node("deep", 13, 2, 4, 3, 1, vec![])],
+                    ),
+                    node("bar", 6, 6, 2, 9, 1, vec![]),
+                    node("baz", 6, 10, 2, 14, 1, vec![]),
+                ],
+            ),
+            node(
+                "Wide",
+                5,
+                21,
+                0,
+                30,
+                1,
+                vec![
+                    node("overlap_a", 6, 22, 0, 27, 5, vec![]),
+                    node("overlap_b", 6, 24, 0, 29, 5, vec![]),
+                ],
+            ),
+            node("top_var", 13, 31, 0, 31, 7, vec![]),
+        ]);
+        let index = ContainingIndex::new(roots.clone()).expect("valid tree");
+        for line in 0..=34u32 {
+            for ch in [0u32, 1, 4, 5, 10] {
+                let fast = index.find_preferring_container(line, ch);
+                let slow = scan_owner(&roots, line, ch);
+                match (&fast, &slow) {
+                    (None, None) => {}
+                    (Some(f), Some(s)) => {
+                        assert!(std::ptr::eq(f.node, s.node), "node mismatch at {line}:{ch}");
+                        assert_eq!(f.name_path, s.name_path, "path at {line}:{ch}");
+                        assert_eq!(f.components, s.components, "components at {line}:{ch}");
+                    }
+                    _ => panic!("existence mismatch at {line}:{ch}: {fast:?} vs {slow:?}"),
+                }
+            }
+        }
+        // Container preferred over a smaller non-container symbol.
+        assert_eq!(
+            index.find_preferring_container(2, 5).unwrap().name_path,
+            "Foo/bar[0]"
+        );
+        // Equal-span container tie: earlier in preorder wins.
+        assert_eq!(
+            index.find_preferring_container(25, 4).unwrap().name_path,
+            "Wide/overlap_a"
+        );
+        // No containing container: deepest symbol of any kind.
+        assert_eq!(
+            index.find_preferring_container(31, 2).unwrap().name_path,
+            "top_var"
+        );
+        assert!(index.find_preferring_container(35, 0).is_none());
+        let empty = ContainingIndex::new(std::sync::Arc::new(vec![])).unwrap();
+        assert!(empty.find_preferring_container(0, 0).is_none());
     }
 
     #[test]
