@@ -123,6 +123,18 @@ struct SymbolFilesCache {
     ignore_stamps: refs::IgnoreStamps,
 }
 
+/// find_file onbellegi: (rel dizin, skip_ignored) anahtari -> tum
+/// dosyalar (uzanti filtresiz) + dizin/ignore damgalari. Maske
+/// filtresi sicak yolda bellek uzerinde uygulanir; yeni dosya ekleme
+/// dizin mtime'ini degistirdiginden, .gitignore duzenlemesi de ignore
+/// damgasiyla yakalanir (symbol_files_cache ile ayni dogrulama).
+struct FindFilesCache {
+    ignored: Vec<String>,
+    files: Vec<PathBuf>,
+    dir_stamps: Vec<(PathBuf, (u128, u64))>,
+    ignore_stamps: refs::IgnoreStamps,
+}
+
 pub struct ProjectState {
     pub project: Project,
     lsp: Arc<LspManager>,
@@ -132,6 +144,7 @@ pub struct ProjectState {
     in_flight: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     refs_index: Mutex<Option<refs::RefIndex>>,
     symbol_files_cache: std::sync::Mutex<HashMap<String, SymbolFilesCache>>,
+    find_files_cache: std::sync::Mutex<HashMap<(String, bool), FindFilesCache>>,
     lsp_synced: Mutex<Option<LspSyncState>>,
     dirty: AtomicBool,
 }
@@ -442,6 +455,7 @@ impl ProjectState {
             in_flight: Mutex::new(HashMap::new()),
             refs_index: Mutex::new(None),
             symbol_files_cache: std::sync::Mutex::new(HashMap::new()),
+            find_files_cache: std::sync::Mutex::new(HashMap::new()),
             lsp_synced: Mutex::new(None),
             dirty: AtomicBool::new(false),
         }
@@ -617,6 +631,9 @@ impl ProjectState {
         }
         *self.lsp_synced.lock().await = None;
         if let Ok(mut c) = self.symbol_files_cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut c) = self.find_files_cache.lock() {
             c.clear();
         }
         self.line_cache.lock().await.clear();
@@ -1065,6 +1082,67 @@ fn collect_symbol_files(state: &Arc<ProjectState>, relative_path: &str) -> Resul
         );
     }
     Ok(files)
+}
+
+/// find_file'in yurudugu dosya listesi (uzanti filtresiz).
+/// Baslangic bir dizin degilse (tek dosya / yok) None doner; cagiran
+/// eskisi gibi fsutil::find_files'a duser.
+fn collect_find_files(
+    state: &Arc<ProjectState>,
+    relative_path: &str,
+    skip_ignored: bool,
+) -> Result<Option<(PathBuf, Vec<PathBuf>)>> {
+    let root = &state.project.root;
+    let start_rel = if relative_path.is_empty() || relative_path.trim() == "." {
+        ""
+    } else {
+        relative_path
+    };
+    let start = fsutil::resolve_within_root(root, start_rel)?;
+    if !start.is_dir() {
+        return Ok(None);
+    }
+    let key = (fsutil::rel_string(root, &start), skip_ignored);
+    let ignored_sig = state.project.ignored().to_vec();
+    let snapshot = {
+        let cache = state
+            .find_files_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).and_then(|c| {
+            if c.ignored == ignored_sig && !c.dir_stamps.is_empty() {
+                Some((
+                    c.files.clone(),
+                    c.dir_stamps.clone(),
+                    c.ignore_stamps.clone(),
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((files, dir_stamps, ignore_stamps)) = snapshot
+        && refs::ignore_stamps_match(&ignore_stamps)
+        && dir_stamps
+            .iter()
+            .all(|(dp, stamp)| refs::dir_stamp(dp).as_ref() == Some(stamp))
+    {
+        return Ok(Some((start, files)));
+    }
+    let (files, dirs, ignore_stamps) =
+        refs::walk_find_files_and_dirs(root, &start, state.project.ignored(), skip_ignored)?;
+    if let Ok(mut cache) = state.find_files_cache.lock() {
+        cache.insert(
+            key,
+            FindFilesCache {
+                ignored: ignored_sig,
+                files: files.clone(),
+                dir_stamps: dirs.into_iter().collect(),
+                ignore_stamps,
+            },
+        );
+    }
+    Ok(Some((start, files)))
 }
 
 async fn load_symbol_files(
@@ -2126,6 +2204,13 @@ impl Engine {
     ) -> Result<String> {
         let st = self.current().await;
         let p = &st.project;
+        if file_mask.trim().is_empty() {
+            bail!("empty file mask");
+        }
+        if let Some((start, paths)) = collect_find_files(&st, relative_path, skip_ignored_files)? {
+            let files = fsutil::filter_found_files(&p.root, &start, file_mask.trim(), &paths)?;
+            return Ok(json!({"files": files}).to_string());
+        }
         let rel = if relative_path.trim().is_empty() {
             "."
         } else {
@@ -5719,6 +5804,87 @@ mod tests {
             collect_symbol_files(&st, "src/lib").unwrap(),
             fresh_dir(&st, "src/lib")
         );
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn find_file_cache_matches_fresh_walk_and_detects_changes() {
+        // Sicak yol (damga tutar) + her degisiklikte taze yuruyus,
+        // ikisi de dogrudan fsutil::find_files ciktisiyla birebir olmali.
+        let root = test_temp_dir("findfile-cache");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+        };
+        write("a.ts", "export const a = 1;\n");
+        write("b.txt", "text\n");
+        write("sub/c.ts", "export const c = 1;\n");
+        write("sub/d.txt", "text\n");
+        write(".gitignore", "# nothing ignored\n");
+        fs::create_dir_all(root.join("empty")).unwrap();
+        let engine = Engine::new(&root, root.clone()).unwrap();
+        let st = engine.current().await;
+        let check = |mask: &'static str, rel: &'static str, skip: bool| {
+            let engine = &engine;
+            let proot = st.project.root.clone();
+            async move {
+                let fresh = fsutil::find_files(&proot, mask, rel, skip, &[]).unwrap();
+                let out = engine.find_file(mask, rel, skip).await.unwrap();
+                let got: Vec<String> = serde_json::from_str::<Value>(&out).unwrap()["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(got, fresh, "mask={mask} rel={rel} skip={skip}");
+            }
+        };
+        check("*.ts", "", true).await;
+        check("*.ts", "", false).await;
+        check("sub/*.ts", "", true).await;
+        check("*.txt", "sub", true).await;
+        check("*", "", true).await;
+        {
+            let cache = st.find_files_cache.lock().unwrap();
+            assert!(
+                cache.len() >= 2,
+                "iki mod da onbelleklenmeli: {:?}",
+                cache.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                cache
+                    .values()
+                    .any(|c| c.files.iter().any(|f| f.ends_with("sub/c.ts")))
+            );
+        }
+        // Sicak yol ayni listeyi doner.
+        check("*.ts", "", true).await;
+        // Ekleme / bos dizine ekleme / yeni alt dizin / silme.
+        write("sub/new.ts", "export const n = 1;\n");
+        check("*.ts", "", true).await;
+        write("empty/f.ts", "export const f = 1;\n");
+        check("*.ts", "", true).await;
+        write("newdir/g.ts", "export const g = 1;\n");
+        check("*.ts", "", true).await;
+        fs::remove_file(root.join("a.ts")).unwrap();
+        check("*.ts", "", true).await;
+        // .gitignore icerik duzenlemesi: dizin damgasi degismez ama
+        // ignore damgasi bayat listeyi yakalar; skip=false etkilenmez.
+        write(".gitignore", "sub/c.ts\n");
+        check("*.ts", "", true).await;
+        check("*.ts", "", false).await;
+        write(".gitignore", "# nothing ignored\n");
+        check("*.ts", "", true).await;
+        // Adli dizin ve tek-dosya/yok baslangic (eski dogrudan yol).
+        check("*.ts", "sub", true).await;
+        check("*.ts", "sub/c.ts", true).await;
+        check("*.txt", "sub/c.ts", true).await;
+        check("*.ts", "no/such", true).await;
+        // Bos maske hata metni ayni kalmali.
+        let err = engine.find_file("", "", true).await.unwrap_err();
+        assert!(format!("{err}").contains("empty file mask"), "{err}");
         engine.shutdown().await;
         fs::remove_dir_all(&root).unwrap();
     }

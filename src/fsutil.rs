@@ -449,7 +449,6 @@ pub fn find_files(
         Some(relative_path)
     };
     let start = resolve_within_root(root, start_rel.unwrap_or(""))?;
-    let re = fnmatch_regex(mask)?;
 
     let paths = if skip_ignored {
         walk_files(
@@ -463,15 +462,27 @@ pub fn find_files(
     } else {
         walk_unfiltered(root, start_rel)?
     };
+    filter_found_files(root, &start, mask, &paths)
+}
 
+/// find_files'in maske filtresi: yurumus dosya listesine uygulanir
+/// (onbellekli liste ile taze yuruyus ayni sonucu vermeli).
+pub fn filter_found_files(
+    root: &Path,
+    start: &Path,
+    mask: &str,
+    paths: &[PathBuf],
+) -> Result<Vec<String>> {
+    let re = fnmatch_regex(mask)?;
     let mut out = Vec::new();
     for path in paths {
+        let path = path.as_path();
         let matched = if mask.contains('/') {
-            let rel = rel_string(root, &path);
+            let rel = rel_string(root, path);
             if re.is_match(&rel) {
                 true
             } else {
-                let under_start = rel_to(&start, &path);
+                let under_start = rel_to(start, path);
                 !under_start.is_empty() && re.is_match(&under_start)
             }
         } else {
@@ -482,7 +493,7 @@ pub fn find_files(
             re.is_match(&base)
         };
         if matched {
-            out.push(rel_string(root, &path));
+            out.push(rel_string(root, path));
         }
     }
     out.sort();

@@ -219,26 +219,61 @@ pub(super) fn walk_files_and_dirs(
     ignored: &[String],
     extensions: &[String],
 ) -> Result<(Vec<PathBuf>, DirStamps, IgnoreStamps)> {
+    walk_files_and_dirs_impl(root, start, ignored, Some(extensions), true)
+}
+
+/// find_file dosya listesi: uzanti filtresi yok; respect_ignore=false
+/// fsutil::walk_unfiltered ile ayni kurulumu kullanir (yalniz gizli
+/// atlanir), ignore damgasi tutulmaz.
+pub(super) fn walk_find_files_and_dirs(
+    root: &Path,
+    start: &Path,
+    ignored: &[String],
+    respect_ignore: bool,
+) -> Result<(Vec<PathBuf>, DirStamps, IgnoreStamps)> {
+    walk_files_and_dirs_impl(root, start, ignored, None, respect_ignore)
+}
+
+fn walk_files_and_dirs_impl(
+    root: &Path,
+    start: &Path,
+    ignored: &[String],
+    extensions: Option<&[String]>,
+    respect_ignore: bool,
+) -> Result<(Vec<PathBuf>, DirStamps, IgnoreStamps)> {
     let ignore_matcher = IgnoreMatcher::new(ignored);
-    let ext_set: HashSet<String> = extensions.iter().map(|e| e.to_ascii_lowercase()).collect();
+    let ext_set: Option<HashSet<String>> =
+        extensions.map(|exts| exts.iter().map(|e| e.to_ascii_lowercase()).collect());
     let root_b = root.to_path_buf();
     let mut builder = WalkBuilder::new(start);
-    builder
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .require_git(false);
+    if respect_ignore {
+        builder
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .require_git(false);
+    } else {
+        builder
+            .hidden(true)
+            .parents(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false);
+    }
     builder.filter_entry(move |entry| {
-        if entry.depth() == 0 {
+        if entry.depth() == 0 || !respect_ignore {
             return true;
         }
-        if entry.file_type().is_some_and(|t| t.is_file()) {
+        if let Some(exts) = &ext_set
+            && entry.file_type().is_some_and(|t| t.is_file())
+        {
             let ext = entry
                 .path()
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            if !ext_set.contains(&ext) {
+            if !exts.contains(&ext) {
                 return false;
             }
         }
@@ -264,7 +299,11 @@ pub(super) fn walk_files_and_dirs(
         }
     }
     files.sort();
-    let ignore_stamps = ignore_file_stamps(root, start, &dirs);
+    let ignore_stamps = if respect_ignore {
+        ignore_file_stamps(root, start, &dirs)
+    } else {
+        Vec::new()
+    };
     Ok((files, dirs, ignore_stamps))
 }
 
